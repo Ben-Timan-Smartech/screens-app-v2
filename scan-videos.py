@@ -626,7 +626,6 @@ def collect_videos_drive() -> list[dict]:
     if drive_client is None:
         return []
     out: list[dict] = []
-    skipped_dirs = ("/old/", "/archive/", "/_old/", "/raw/")
     total = len(BRANDS)
     for idx, brand in enumerate(BRANDS, 1):
         # PROGRESS: tag is parsed by serve.py to drive the Drive Sync card.
@@ -645,11 +644,10 @@ def collect_videos_drive() -> list[dict]:
         for file_idx, f in enumerate(files):
             name = f.get("name", "")
             stem = Path(name).stem
-            # Apply the same "_old", "raw" filename heuristic as filesystem
-            # mode — though we already excluded those folders, defensive.
-            joined_lower = name.lower()
-            if any(s.strip("/") in joined_lower for s in skipped_dirs):
-                continue
+            # Old / _old / archive / raw FOLDERS are already left out by
+            # list_videos_recursive. Don't test the file name as well: a
+            # substring check dropped every "Foldable", "Gold", "Cardholder",
+            # "Bold" and "Archive"-frame video (Rio Beauty foot spa, Dec 2026).
 
             kind = _media_kind(name)
             if kind is None:
