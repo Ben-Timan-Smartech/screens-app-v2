@@ -97,6 +97,12 @@ Rules:
   whose card it should show. It then gets that card's name, description,
   photo, price and promotions. A price typed in for it is set on that library
   video too. No app update needed.
+- **Videos with "old" in the name are no longer hidden.** The Drive scan left
+  out any file whose name merely contained "old", "raw" or "archive", so
+  "Foldable", "Gold", "Cardholder", "Bold" and "Hot and Cold" videos never
+  reached the library and their tm:rw videos stayed "Not synced yet" (Rio
+  Beauty foot spa, SKG G7Pro Fold and 17 more). Only folders called Old, Raw
+  or Archive are skipped now. No app update needed.
 
 ## v0.2.24
 
