@@ -237,7 +237,7 @@ const VideoTile = ({ v, selected, onToggle, onPreview }) => {
           {/* Registered in tm:rw but the file isn't in the Drive folder yet,
               so it can't go on a screen (the tick is disabled). */}
           {v.pendingSync && (
-            <span title="Set up in tm:rw but the video file hasn't synced yet. It can go on a screen once it's in the brand's Drive folder.">
+            <span title="Set up in tm:rw but the video file hasn't synced yet. Once it's in the brand's Drive folder, the CMS picks it up within about 10 minutes. Click the video to see what it's waiting for.">
               <Chip tone="info">Not synced yet</Chip>
             </span>
           )}
@@ -480,7 +480,7 @@ const VideoListRow = ({ v, selected, onToggle, onPreview, divider }) => {
                 but not in the Drive folder yet, so not pushable. We only
                 flag the exceptions so a healthy list isn't noisy. */}
             {v.pendingSync ? (
-              <span style={{ flexShrink: 0, fontSize: 9, fontWeight: 500, color: 'var(--info)', background: 'var(--info-bg)', padding: '1px 5px', borderRadius: 3, textTransform: 'uppercase', letterSpacing: 0.4 }} title="Registered in the asset manager but not in the Drive folder yet — can't push until it syncs">Pending</span>
+              <span style={{ flexShrink: 0, fontSize: 9, fontWeight: 500, color: 'var(--info)', background: 'var(--info-bg)', padding: '1px 5px', borderRadius: 3, textTransform: 'uppercase', letterSpacing: 0.4 }} title="Registered in the asset manager but not in the Drive folder yet, so it can't go on a screen. Picked up within about 10 minutes of the file landing. Click it to see what it's waiting for.">Pending</span>
             ) : v.tmrwAssigned === false && (
               <span style={{ flexShrink: 0, fontSize: 9, fontWeight: 500, color: 'var(--warn)', background: 'var(--warn-bg)', padding: '1px 5px', borderRadius: 3, textTransform: 'uppercase', letterSpacing: 0.4 }}>Orphan</span>
             )}
@@ -825,6 +825,92 @@ const PriceEditor = ({ mediaUrl, brand }) => {
 // Preview modal — full-bleed video player with native controls.
 // ESC closes; clicking the dark backdrop closes; close button top-right.
 // ─────────────────────────────────────────────────────────────
+// v0.2.27: a tm:rw video whose file hasn't synced says why: the file name
+// tm:rw expects, the folder the CMS looked in and the other files there, so
+// a misnamed file is easy to spot. The CMS checks Drive every 10 minutes by
+// itself; "Look again now" is for someone who has just put the file in.
+const PendingSyncBox = ({ video, onFound }) => {
+  const auth = useAuth();
+  const canSync = can(auth.user || { permissions: [] }, 'library.sync');
+  const [state, setState] = React.useState('idle');   // idle | looking | missing | busy
+  const folder = video.expectedFolder;
+  const files = video.folderFiles || [];
+  const mono = { fontFamily: 'var(--font-mono)', fontWeight: 500, wordBreak: 'break-all' };
+
+  const lookAgain = async () => {
+    if (state === 'looking') return;
+    setState('looking');
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const info = async () => (await fetch('/api/library/info', { cache: 'no-store' })).json();
+    try {
+      const before = (await info()).lastRunAt;
+      const r = await fetch('/api/library/refresh-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ brand: folder || video.brand }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      let done = false;
+      for (const t0 = Date.now(); Date.now() - t0 < 180000;) {
+        await sleep(2500);
+        const i = await info();
+        if (!i.running && i.lastRunAt !== before) { done = true; break; }
+      }
+      if (!done) { setState('busy'); return; }
+      const lib = await (await fetch('/api/library?_ts=' + Date.now(), { cache: 'no-store' })).json();
+      const fn = (video.filename || '').toLowerCase();
+      const found = (lib.videos || []).some((v) => v.mediaUrl && !v.pendingSync
+        && ((v.filename || '').toLowerCase() === fn || (v.tmrwFilename || '').toLowerCase() === fn));
+      window.dispatchEvent(new CustomEvent('library-refresh'));
+      if (found) {
+        showToast('Found it. The video can go on screens now.', 'ok');
+        onFound && onFound();
+      } else {
+        setState('missing');
+      }
+    } catch (e) {
+      showToast(`Couldn't look again: ${e.message}`, 'err');
+      setState('idle');
+    }
+  };
+
+  return (
+    <div style={{ margin: '16px 20px 0', padding: 14, border: 'var(--border)', borderRadius: 8, background: 'var(--info-bg)' }}>
+      <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-1)', marginBottom: 6 }}>
+        Not synced yet, so it can't go on a screen
+      </div>
+      <div style={{ fontSize: 12, color: 'var(--ink-2)', lineHeight: 1.5 }}>
+        {folder
+          ? <>tm:rw expects a file called <span style={mono}>{video.filename}</span> in the <b>{folder}</b> folder in Brand Content, and there isn't one.</>
+          : <>Brand Content has no <b>{video.brand}</b> folder with files in it. Put <span style={mono}>{video.filename}</span> in a folder called <b>{video.brand}</b>.</>}
+        {' '}The CMS checks Drive every 10 minutes and picks the file up by itself.
+      </div>
+      {folder && files.length > 0 && (
+        <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 8 }}>
+          Other files in that folder. If one of them is this video, rename it to the name above:
+          <ul style={{ margin: '4px 0 0', paddingLeft: 18, fontFamily: 'var(--font-mono)', fontSize: 11, wordBreak: 'break-all' }}>
+            {files.map((f) => <li key={f}>{f}</li>)}
+          </ul>
+        </div>
+      )}
+      {state === 'missing' && (
+        <div style={{ fontSize: 12, color: 'var(--warn)', marginTop: 8 }}>Looked again just now: it still isn't there.</div>
+      )}
+      {state === 'busy' && (
+        <div style={{ fontSize: 12, color: 'var(--warn)', marginTop: 8 }}>Drive is still being scanned. Try again in a minute.</div>
+      )}
+      {canSync && (
+        <div style={{ marginTop: 10 }}>
+          <Button variant="secondary" size="sm" icon={<Icon.refresh size={12} />}
+            disabled={state === 'looking'} onClick={lookAgain}>
+            {state === 'looking' ? 'Looking…' : 'Look again now'}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const PreviewModal = ({ video, onClose }) => {
   // Prefer server-emitted, then cached browser probe, then null.
   const initialDims = video
@@ -944,6 +1030,7 @@ const PreviewModal = ({ video, onClose }) => {
             scrolling past the placeholder; the whole body now scrolls. */}
         <div style={{ overflowY: 'auto', minHeight: 0, flex: '1 1 auto' }}>
         {video.mediaUrl && !video.pendingSync && <PriceEditor mediaUrl={video.mediaUrl} brand={video.brand} />}
+        {video.pendingSync && <PendingSyncBox video={video} onFound={onClose} />}
         {(() => {
           // mediaUrl is "/media/<driveId>" for Drive-synced videos,
           // "/uploaded/<filename>" for direct CMS uploads. Only the

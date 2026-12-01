@@ -2954,6 +2954,36 @@ def _library_with_logos() -> tuple[dict, str]:
     # the rest can be surfaced as "active, pending sync" entries below.
     videos = data.get("videos")
     matched: dict[str, set] = {}   # brandLower -> {fileNameLower matched}
+
+    def _tag(v: dict, row: dict) -> dict:
+        nv = {**v, "tmrwAssigned": True, "tmrwActive": row["active"],
+              "tmrwScope": row.get("scope")}
+        if row.get("productName"):
+            nv["productLine"] = row["productName"]
+        # v0.1.71: SKU + tm:rw orientation/resolution feed the
+        # Content Library list columns. The scan already has
+        # width/height for matched files; tm:rw fills the gaps
+        # (and is the only source for the SKU).
+        if row.get("sku"):
+            nv["sku"] = row["sku"]
+        if row.get("orientation"):
+            nv["tmrwOrientation"] = row["orientation"]
+        if row.get("resolution"):
+            nv["tmrwResolution"] = row["resolution"]
+        # v0.1.77: product packshot thumbnail for the Content Library.
+        if row.get("packshotUrl"):
+            nv["packshotUrl"] = row["packshotUrl"]
+        # v0.1.86: product-card fields (shopper-facing card).
+        if row.get("description"):
+            nv["description"] = row["description"]
+        if row.get("descriptionLong"):
+            nv["descriptionLong"] = row["descriptionLong"]
+        if row.get("prices"):
+            nv["prices"] = row["prices"]
+        if row.get("products"):
+            nv["products"] = row["products"]      # v0.2.8: cycle list
+        return nv
+
     if isinstance(videos, list):
         new_videos = []
         for v in videos:
@@ -2963,35 +2993,59 @@ def _library_with_logos() -> tuple[dict, str]:
             row = bucket["videos"].get(fnkey) if bucket else None
             if row:
                 matched.setdefault(bkey, set()).add(fnkey)
-                nv = {**v, "tmrwAssigned": True, "tmrwActive": row["active"],
-                      "tmrwScope": row.get("scope")}
-                if row.get("productName"):
-                    nv["productLine"] = row["productName"]
-                # v0.1.71: SKU + tm:rw orientation/resolution feed the
-                # Content Library list columns. The scan already has
-                # width/height for matched files; tm:rw fills the gaps
-                # (and is the only source for the SKU).
-                if row.get("sku"):
-                    nv["sku"] = row["sku"]
-                if row.get("orientation"):
-                    nv["tmrwOrientation"] = row["orientation"]
-                if row.get("resolution"):
-                    nv["tmrwResolution"] = row["resolution"]
-                # v0.1.77: product packshot thumbnail for the Content Library.
-                if row.get("packshotUrl"):
-                    nv["packshotUrl"] = row["packshotUrl"]
-                # v0.1.86: product-card fields (shopper-facing card).
-                if row.get("description"):
-                    nv["description"] = row["description"]
-                if row.get("descriptionLong"):
-                    nv["descriptionLong"] = row["descriptionLong"]
-                if row.get("prices"):
-                    nv["prices"] = row["prices"]
-                if row.get("products"):
-                    nv["products"] = row["products"]      # v0.2.8: cycle list
-                new_videos.append(nv)
+                new_videos.append(_tag(v, row))
             else:
                 new_videos.append({**v, "tmrwAssigned": False, "tmrwActive": False})
+
+        # v0.2.27: a second look for assigned videos the exact match missed.
+        # The file is often there under a slightly different name, or in
+        # another brand's folder (B.BOX's video sits in "B BOX FOR KIDS").
+        # In order: the same name ignoring case, spaces and punctuation in
+        # the brand's own folder; then the exact name, then that loose name,
+        # in any folder. Only a Drive file nothing else has claimed counts,
+        # and only when exactly one fits, so a common name never grabs the
+        # wrong video.
+        def _loose(name) -> str:
+            return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+        free = [i for i, v in enumerate(new_videos)
+                if not v.get("tmrwAssigned") and (v.get("mediaUrl") or "").startswith("/media/")]
+
+        def _only(pred):
+            hits = [i for i in free if pred(new_videos[i])]
+            return hits[0] if len(hits) == 1 else None
+
+        for bkey, bucket in vids.items():
+            done = matched.setdefault(bkey, set())
+            for fnkey, row in bucket["videos"].items():
+                if fnkey in done:
+                    continue
+                loose = _loose(fnkey)
+                i = None
+                if loose:
+                    i = _only(lambda v: (v.get("brand") or "").lower() == bkey
+                              and _loose(v.get("filename")) == loose)
+                if i is None:
+                    i = _only(lambda v: (v.get("filename") or "").lower() == fnkey)
+                if i is None and loose:
+                    i = _only(lambda v: _loose(v.get("filename")) == loose)
+                if i is None:
+                    continue
+                done.add(fnkey)
+                free.remove(i)
+                new_videos[i] = {**_tag(new_videos[i], row), "tmrwFilename": row["fileName"]}
+
+        # Which Drive folder each brand's files came from, and the files in it
+        # that no tm:rw video claims. A stuck video shows both, so the person
+        # fixing it sees where the CMS looked and can spot a misnamed file.
+        drive_folder: dict[str, str] = {}
+        unclaimed: dict[str, list] = {}
+        for v in new_videos:
+            if (v.get("mediaUrl") or "").startswith("/media/"):
+                k = (v.get("brand") or "").lower()
+                drive_folder.setdefault(k, v.get("brand"))
+                if not v.get("tmrwAssigned") and v.get("filename"):
+                    unclaimed.setdefault(k, []).append(v["filename"])
 
         # v0.1.65: surface assigned videos tm:rw knows about but that
         # aren't in the Drive scan yet (e.g. a brand-wide video for a
@@ -3004,6 +3058,7 @@ def _library_with_logos() -> tuple[dict, str]:
             for fnkey, row in bucket["videos"].items():
                 if fnkey in done:
                     continue
+                folder = drive_folder.get(bkey)
                 new_videos.append({
                     "id": f"tmrw-{_slug(bkey)}-{_slug(row['fileName'])}",
                     "title": row.get("productName") or row["fileName"],
@@ -3033,6 +3088,10 @@ def _library_with_logos() -> tuple[dict, str]:
                     "products": row.get("products"),             # v0.2.8
                     "pendingSync": True,
                     "source": "tmrw",
+                    # v0.2.27: where the CMS looked (None = the brand has no
+                    # folder with files in Brand Content) and what's there.
+                    "expectedFolder": folder,
+                    "folderFiles": sorted(unclaimed.get(bkey, []), key=str.lower)[:8] if folder else [],
                 })
         out["videos"] = new_videos
 
@@ -4661,9 +4720,24 @@ _sync_state: dict = {
 _PROGRESS_RE = re.compile(r"^PROGRESS:\s+(\d+)/(\d+)\s+(.*)$")
 
 
-def run_library_scan(force_full: bool = False, only_brand: str | None = None) -> dict:
+def _library_digest() -> str | None:
+    """Hash of library.json's bytes (None if unreadable). A forced scan
+    rewrites the file even when nothing changed, so compare content."""
+    import hashlib
+    try:
+        return hashlib.sha1(LIBRARY_JSON.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def run_library_scan(force_full: bool = False, only_brand: str | None = None,
+                     auto: bool = False) -> dict:
     """Synchronously re-run scan-videos.py. Streams progress lines into
     _sync_state so the Drive Sync UI can render a live count.
+
+    v0.2.27: `auto=True` is the 10-minute background check. It only adds
+    an activity-feed line when the library actually changed (or the first
+    time it fails), so the feed isn't a "sync complete" every 10 minutes.
 
     v0.1.46: pass `force_full=True` from manual "Sync now" requests so
     the change-token short-circuit in scan-videos.py is bypassed.
@@ -4682,6 +4756,8 @@ def run_library_scan(force_full: bool = False, only_brand: str | None = None) ->
         _sync_state["progressCurrent"] = None
         _sync_state["progressTotal"] = None
         _sync_state["progressLabel"] = None
+        failed_before = _sync_state["lastSuccess"] is False
+    digest_before = _library_digest()
     tail: list[str] = []        # last few lines for error reporting
     try:
         scan_script = PROJECT / "scan-videos.py"
@@ -4771,22 +4847,27 @@ def run_library_scan(force_full: bool = False, only_brand: str | None = None) ->
             _sync_state["progressCurrent"] = None
             _sync_state["progressTotal"] = None
             _sync_state["progressLabel"] = None
+        changed = _library_digest() != digest_before
         if ok:
-            print(f"[sync] scan-videos.py OK - {count} videos", file=sys.stderr)
-            _log_activity(
-                kind="sync",
-                text=f"Drive sync complete · {count} video{'' if count == 1 else 's'}",
-                icon="sync",
-                tone="ok",
-            )
+            print(f"[sync] scan-videos.py OK - {count} videos"
+                  f"{'' if changed else ' (no change)'}", file=sys.stderr)
+            if not auto or changed:
+                _log_activity(
+                    kind="sync",
+                    text=(f"Drive sync complete · {count} video{'' if count == 1 else 's'}" if not auto
+                          else f"New or changed files picked up from Drive · {count} video{'' if count == 1 else 's'}"),
+                    icon="sync",
+                    tone="ok",
+                )
         else:
             print(f"[sync] scan-videos.py FAILED - exit {proc.returncode}", file=sys.stderr)
-            _log_activity(
-                kind="sync",
-                text=f"Drive sync failed (exit {proc.returncode})",
-                icon="warning",
-                tone="err",
-            )
+            if not auto or not failed_before:
+                _log_activity(
+                    kind="sync",
+                    text=f"Drive sync failed (exit {proc.returncode})",
+                    icon="warning",
+                    tone="err",
+                )
         return {"ok": ok, "count": count, "error": err}
     except Exception as e:
         with _SYNC_LOCK:
@@ -4810,7 +4891,7 @@ def _trigger_initial_sync_if_needed() -> None:
     """Fire one library scan in the background if the cached file is
     missing or empty. The CMS shows "no content" until library.json
     has videos in it — without this, a fresh container shows nothing
-    for up to 24h while the daily loop sleeps.
+    until the 10-minute background check first runs.
 
     Cheap to call: a few stat() calls + maybe a JSON parse.
     """
@@ -4832,15 +4913,27 @@ def _trigger_initial_sync_if_needed() -> None:
     threading.Thread(target=run_library_scan, daemon=True).start()
 
 
-def daily_sync_loop() -> None:
-    """Re-run the library scan every 24 hours. Designed to run in a daemon
-    thread so it dies with the server."""
+LIBRARY_POLL_SEC = max(60, int(os.environ.get("SCREENS_LIBRARY_POLL_SEC") or 600))
+
+
+def library_sync_loop() -> None:
+    """v0.2.27: check Drive for new or changed files every 10 minutes
+    (SCREENS_LIBRARY_POLL_SEC), so a video dropped into a brand folder
+    reaches the library without anyone pressing Refresh. Most checks end
+    in about a second: the scan asks Drive what changed since its last
+    cursor and stops unless a video, still or folder did. Once a day it
+    re-scans everything anyway, as a safety net for anything the change
+    feed missed. Was a scan every 24 hours. Runs in a daemon thread."""
+    last_full = time.time()
     while True:
-        time.sleep(24 * 60 * 60)
+        time.sleep(LIBRARY_POLL_SEC)
+        full = time.time() - last_full >= 24 * 60 * 60
         try:
-            run_library_scan()
+            res = run_library_scan(force_full=full, auto=True)
+            if full and res.get("ok"):
+                last_full = time.time()
         except Exception as e:
-            print(f"[sync] daily failure: {e}", file=sys.stderr)
+            print(f"[sync] background check failed: {e}", file=sys.stderr)
 
 
 def _build_splash_registry() -> None:
@@ -9925,10 +10018,9 @@ def main() -> None:
     threading.Thread(target=_flush_state_loop, daemon=True).start()
     # v0.2.26: starts and ends dated promotions on screen.
     threading.Thread(target=_promo_loop, daemon=True).start()
-    # Daily re-scan in a background thread. Doesn't run on boot — the
-    # existing library.json from the last run is used; Drive Sync UI lets
-    # the user trigger an on-demand scan if needed.
-    threading.Thread(target=daily_sync_loop, daemon=True).start()
+    # v0.2.27: checks Drive for new files every 10 minutes (was a daily
+    # re-scan). Doesn't run on boot — the existing library.json is used.
+    threading.Thread(target=library_sync_loop, daemon=True).start()
     # v0.1.85: watch for screens dropping offline and alert (webhook + activity).
     threading.Thread(target=_offline_monitor_loop, daemon=True).start()
     # v0.2.15: event scheduler — auto-starts signed-off events when their

@@ -319,10 +319,13 @@ def changes_since(drive_id: str, page_token: str) -> tuple[list[dict], str]:
     """Walk all change pages since `page_token` and return
     `(changes, next_token)`.
 
-    Each change is `{fileId, removed}`. `removed=True` means the file
-    is gone (deleted, trashed, or lost ACL visibility — the loss
-    cases are gated by `includeCorpusRemovals=True`). `next_token` is
-    the cursor to persist for the next call.
+    Each change is `{fileId, removed, mimeType, name}`. `removed=True`
+    means the file is gone (deleted, trashed, or lost ACL visibility —
+    the loss cases are gated by `includeCorpusRemovals=True`).
+    `mimeType` / `name` come from the change's file resource when Drive
+    sends one (None for a removal), so the caller can ignore changes to
+    documents and spreadsheets elsewhere in the shared drive.
+    `next_token` is the cursor to persist for the next call.
     """
     svc = _get_service()
     changes: list[dict] = []
@@ -336,14 +339,20 @@ def changes_since(drive_id: str, page_token: str) -> tuple[list[dict], str]:
             supportsAllDrives=True,
             spaces="drive",
             includeCorpusRemovals=True,
-            fields="nextPageToken, newStartPageToken, changes(fileId,removed)",
+            fields="nextPageToken, newStartPageToken, changes(fileId,removed,file(mimeType,name))",
             pageSize=1000,
         ).execute()
         for c in resp.get("changes", []) or []:
             fid = c.get("fileId")
             if not fid:
                 continue
-            changes.append({"fileId": fid, "removed": bool(c.get("removed"))})
+            f = c.get("file") or {}
+            changes.append({
+                "fileId": fid,
+                "removed": bool(c.get("removed")),
+                "mimeType": f.get("mimeType"),
+                "name": f.get("name"),
+            })
         if resp.get("nextPageToken"):
             token = resp["nextPageToken"]
             continue
