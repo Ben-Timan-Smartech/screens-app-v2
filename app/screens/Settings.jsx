@@ -816,8 +816,8 @@ const DriveSyncTab = () => {
         <div style={{ fontSize: 16, fontWeight: 500, color: 'var(--ink-1)' }}>Drive sync</div>
         <div style={{ fontSize: 12, color: 'var(--ink-4)', marginTop: 2 }}>
           {cloud
-            ? 'Re-scans the brand content folder on Google Drive via the Drive API. Auto-runs every 24 hours.'
-            : "Re-scans the brand content folder on this machine's Google Drive sync. Auto-runs every 24 hours."}
+            ? 'Re-scans the brand content folder on Google Drive via the Drive API. Checks for new files every 10 minutes.'
+            : "Re-scans the brand content folder on this machine's Google Drive sync. Checks for new files every 10 minutes."}
         </div>
       </div>
 
@@ -906,8 +906,8 @@ const DriveSyncTab = () => {
         <SettingsRow
           label="Auto-sync"
           sub={cloud
-            ? 'Every 24 hours while the Cloud Run instance is up. Click Sync now to trigger one on demand.'
-            : 'Every 24 hours while the server is running. Restart serve.py to trigger one immediately.'} />
+            ? 'Checks Drive every 10 minutes and adds new or changed files by itself, with a full re-scan once a day. Click Sync now to run one straight away.'
+            : 'Checks every 10 minutes while the server is running, with a full re-scan once a day. Click Sync now to run one straight away.'} />
       </div>
 
       {info?.lastError && (

@@ -103,6 +103,19 @@ Rules:
   reached the library and their tm:rw videos stayed "Not synced yet" (Rio
   Beauty foot spa, SKG G7Pro Fold and 17 more). Only folders called Old, Raw
   or Archive are skipped now. No app update needed.
+- **New videos turn up by themselves.** The CMS now checks Drive every 10
+  minutes (it was once a day), so a video put in a brand's folder reaches the
+  library within about 10 minutes without anyone pressing Refresh. Most checks
+  take about a second, because they stop unless a video, still or folder
+  changed. A full re-scan still runs once a day.
+- **Uploads stay in the library.** Every Drive scan used to drop the videos
+  uploaded straight to the CMS from the library (Holt B6). They're kept now.
+- **"Not synced yet" says why.** Click the video to see the file name tm:rw
+  expects, the folder the CMS looked in and the other files in it, so a
+  misnamed file is easy to spot, plus a "Look again now" button. A file with
+  the same name in another brand's folder, or the same name give or take
+  capitals, spaces and dashes, now counts as found (B.BOX's video sits in
+  "B BOX FOR KIDS"). No app update needed.
 
 ## v0.2.24
 

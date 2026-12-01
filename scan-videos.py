@@ -1069,6 +1069,69 @@ def _save_token(drive_id: str, token: str) -> None:
         print(f"[token] couldn't write token file: {e}", flush=True)
 
 
+_FOLDER_MIME = "application/vnd.google-apps.folder"
+
+
+def _library_media_ids() -> set[str]:
+    """Drive file ids the current library.json lists (mediaUrl
+    "/media/<id>"). Empty when there's no library yet."""
+    try:
+        lib = json.loads(LIBRARY_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    out: set[str] = set()
+    for v in lib.get("videos") or []:
+        url = v.get("mediaUrl") or ""
+        if url.startswith("/media/") and "/" not in url[len("/media/"):]:
+            out.add(urllib.parse.unquote(url[len("/media/"):]))
+    return out
+
+
+def _change_matters(change: dict, listed_ids: set[str]) -> bool:
+    """Whether one Drive change could alter the library: a video, still or
+    folder was added, edited, moved, renamed or trashed, or a file the
+    library lists is gone. A removal carries no file details, so it only
+    counts when the library lists that file (a deleted brand folder is
+    caught by the daily full scan)."""
+    mt = change.get("mimeType") or ""
+    name = (change.get("name") or "").lower()
+    if change.get("removed") or not (mt or name):
+        return change.get("fileId") in listed_ids
+    return (mt == _FOLDER_MIME or mt.startswith("video/") or mt.startswith("image/")
+            or name.endswith(VIDEO_EXTS) or name.endswith(IMAGE_EXTS))
+
+
+def _keep_uploads(library: dict) -> dict:
+    """Carry the CMS's own uploads (mediaUrl "/uploaded/...") over from the
+    library.json on disk into a freshly scanned library, with their brand
+    records. A Drive scan only knows Drive files, so writing its result as
+    it stood used to drop every video uploaded through the CMS (Holt B6).
+    Re-reads the file just before the write so an upload saved while the
+    scan ran isn't lost either."""
+    try:
+        on_disk = json.loads(LIBRARY_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return library
+    videos = [v for v in library.get("videos") or []
+              if not (v.get("mediaUrl") or "").startswith("/uploaded/")]
+    brands = list(library.get("brands") or [])
+    uploads = [v for v in on_disk.get("videos") or []
+               if (v.get("mediaUrl") or "").startswith("/uploaded/")]
+    if not uploads:
+        return {**library, "videos": videos}
+    known = {(b.get(k) or "").lower() for b in brands for k in ("id", "name")}
+    old_brands = {(b.get("id") or "").lower(): b for b in on_disk.get("brands") or []}
+    for v in uploads:
+        b = (v.get("brand") or "").strip()
+        if b and b.lower() not in known:
+            brands.append(old_brands.get(b.lower())
+                          or {"id": b, "name": b.replace("-", " ").title(), "videos": 0, "products": []})
+            known.add(b.lower())
+    brands.sort(key=lambda r: (r.get("name") or "").lower())
+    print(f"Kept {len(uploads)} CMS upload(s) from the previous library.json", flush=True)
+    return {**library, "brands": brands, "videos": videos + uploads}
+
+
 def _scan_single_brand(only_brand: str, cloud_mode: bool, sticky_flags: dict) -> None:
     """v0.1.68: re-scan ONE brand folder and merge it into the existing
     library.json, leaving every other brand untouched. Backs the CMS
@@ -1131,12 +1194,12 @@ def _scan_single_brand(only_brand: str, cloud_mode: bool, sticky_flags: dict) ->
         })
     merged_brands = sorted(other_brands, key=lambda b: (b.get("name") or "").lower())
 
-    library = {"brands": merged_brands, "videos": merged_videos}
+    library = _keep_uploads({"brands": merged_brands, "videos": merged_videos})
     LIBRARY_JSON.parent.mkdir(parents=True, exist_ok=True)
     tmp = LIBRARY_JSON.with_suffix(LIBRARY_JSON.suffix + ".tmp")
     tmp.write_text(json.dumps(library, indent=2), encoding="utf-8")
     tmp.replace(LIBRARY_JSON)
-    print(f"[folder] merged '{target['name']}' — library now {len(merged_videos)} video(s) across {len(merged_brands)} brand(s)", flush=True)
+    print(f"[folder] merged '{target['name']}' — library now {len(library['videos'])} video(s) across {len(library['brands'])} brand(s)", flush=True)
 
 
 def main():
@@ -1206,6 +1269,16 @@ def main():
                     # Persist the same token explicitly so the next call
                     # starts from the same anchor; cheap and avoids any
                     # weird "token expired" edge cases later.
+                    _save_token(drive_id_for_token, next_token)
+                    return
+                # The cursor covers the whole shared drive, so most changes
+                # are documents and spreadsheets nowhere near Brand Content.
+                # The CMS checks every few minutes, so only re-scan when a
+                # video, still or folder changed (or a listed file went).
+                listed = _library_media_ids()
+                if not any(_change_matters(c, listed) for c in changes):
+                    print(f"[token] {len(changes)} change(s) since last cursor, none to a video, still "
+                          "or folder — skipping full scan", flush=True)
                     _save_token(drive_id_for_token, next_token)
                     return
                 print(f"[token] {len(changes)} change(s) since last scan", flush=True)
@@ -1292,7 +1365,7 @@ def main():
             "videos": count,
             "products": b["products"],
         })
-    library = {"brands": brand_records, "videos": videos}
+    library = _keep_uploads({"brands": brand_records, "videos": videos})
     # Atomic write: stage to a temp file in the same dir, then rename.
     # On gcsfuse this is a copy + delete (not POSIX-atomic) but
     # crucially a partial-write reader sees the *old* library.json,
