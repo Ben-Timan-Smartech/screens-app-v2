@@ -228,6 +228,11 @@ dependencies {
     // (so the legacy flavor's minSdk 23 is covered).
     implementation("io.coil-kt:coil-compose:2.6.0")
 
+    // ZXing core: draws the phone-setup QR on the first-run setup screen.
+    // Pure Java with no Android dependencies, so it covers the legacy
+    // flavor's minSdk 23 too. Only the encoder is used, never the camera.
+    implementation("com.google.zxing:core:3.5.3")
+
     // Networking — Retrofit over OkHttp with kotlinx.serialization
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")

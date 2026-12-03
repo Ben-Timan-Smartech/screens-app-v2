@@ -315,7 +315,7 @@ fun DeviceAdminScreen(
                     // "demo (no backend)" even on a fully-registered tablet. Show
                     // the human-readable screen code set during onboarding instead;
                     // the device ID above is the real server-side identifier.
-                    InfoRow("Screen code", locScreenCode ?: "(not set)")
+                    InfoRow("Screen name", locScreenCode ?: "(not set)")
                     // Sync group is read-only here; admins set it from the CMS
                     // screen detail page. Showing it lets staff confirm whether
                     // this tablet is locked to another screen's playback or

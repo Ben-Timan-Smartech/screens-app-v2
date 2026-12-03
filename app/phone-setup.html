@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#141414">
+<title>Set up a screen · Screens</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#F7F6F2;color:#141414;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:480px;margin:0 auto;padding:20px 16px 48px}
+.top{display:flex;align-items:center;gap:10px;margin-bottom:24px;color:#6E6B62;font-size:14px}
+.logo{width:32px;height:32px;border-radius:8px;background:#141414;color:#F7F6F2;display:flex;align-items:center;justify-content:center;font-weight:500}
+h1{font-size:24px;font-weight:500;margin:0 0 6px;letter-spacing:-.2px}
+.sub{color:#6E6B62;font-size:14px;margin:0 0 20px}
+.lbl{display:block;font-size:13px;color:#6E6B62;margin:0 0 6px}
+.field{width:100%;height:46px;font-size:16px;color:#141414;background:#fff;border:1px solid #CFCAbd;border-radius:4px;padding:0 12px;-webkit-appearance:none;appearance:none}
+select.field{background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%236E6B62' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 12px center;padding-right:32px}
+.field:disabled{opacity:.6}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:3px;text-transform:uppercase}
+.row{margin-bottom:16px}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+.hint{font-size:13px;color:#8A867B;margin:6px 0 0}
+.warn{font-size:13px;color:#9A5B00;margin:6px 0 0}
+.err{font-size:14px;color:#B42318;margin:8px 0}
+.btn{display:flex;align-items:center;justify-content:center;width:100%;height:50px;border:0;border-radius:4px;background:#141414;color:#F7F6F2;font:500 16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;text-decoration:none;cursor:pointer}
+.btn:disabled{background:#B9B5AA;cursor:default}
+.btn.sec{background:#fff;color:#141414;border:1px solid #CFCAbd}
+.stack{display:flex;flex-direction:column;gap:10px}
+.note{border-radius:6px;padding:12px 14px;font-size:14px;margin:0 0 16px}
+.note.ok{background:#E3F1E4}.note.warn{background:#FBEFD9}.note.err{background:#FBE4E1}
+.dev{display:flex;align-items:center;gap:12px;background:#fff;border:1px solid #E2DED3;border-radius:6px;padding:12px 14px;margin:0 0 20px}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:#C0392B}.dot.on{background:#2F8A3B}
+.dev small{display:block;color:#8A867B;font-size:12.5px;overflow-wrap:anywhere}
+.gsi{min-height:44px;margin:8px 0}
+.hide{display:none}
+</style>
+</head>
+<body>
+<main><div class="top"><div class="logo">S</div>Screens · Smartech Group</div><div id="app"></div></main>
+<script id="d" type="application/json">__DATA__</script>
+<script>
+(function(){
+var D=JSON.parse(document.getElementById('d').textContent),app=document.getElementById('app'),LAST='screens.setup.last';
+function h(t,a){var e=document.createElement(t),k,v,i,c;if(a)for(k in a){v=a[k];if(v==null||v===false)continue;if(k==='cls')e.className=v;else if(k==='text')e.textContent=v;else if(k.slice(0,2)==='on')e.addEventListener(k.slice(2),v);else e.setAttribute(k,v===true?'':v)}for(i=2;i<arguments.length;i++){c=arguments[i];if(c==null||c===false)continue;e.appendChild(typeof c==='string'?document.createTextNode(c):c)}return e}
+function show(){app.innerHTML='';for(var i=0;i<arguments.length;i++)if(arguments[i])app.appendChild(arguments[i])}
+function head(t,s){return h('div',null,h('h1',{text:t}),s?h('p',{cls:'sub',text:s}):null)}
+function note(tone,t){return h('div',{cls:'note '+tone,text:t})}
+function norm(s){return(s||'').replace(/[^A-Za-z0-9]/g,'').toUpperCase()}
+function last(){try{return JSON.parse(sessionStorage.getItem(LAST)||'{}')||{}}catch(e){return{}}}
+function keep(v){try{sessionStorage.setItem(LAST,JSON.stringify(v))}catch(e){}}
+function post(url,body){return fetch(url,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json().catch(function(){return{}}).then(function(d){return{ok:r.ok,status:r.status,data:d}})})}
+var TITLE='Set up a screen';
+var EXPIRED=function(c){return 'Code '+c+" has expired or doesn't exist. Codes last 30 minutes and the screen shows a new one by itself, so scan it again or type the new code."};
+
+function entry(){
+  var inp=h('input',{type:'text',cls:'field mono',maxlength:'12',autocomplete:'off',autocapitalize:'characters',spellcheck:'false'}),
+      btn=h('button',{cls:'btn',disabled:true,text:'Continue'});
+  function go(){var c=norm(inp.value);if(c.length>=4)location.href='/setup/'+c}
+  inp.addEventListener('input',function(){btn.disabled=norm(inp.value).length<4});
+  inp.addEventListener('keydown',function(e){if(e.key==='Enter')go()});
+  btn.addEventListener('click',go);
+  setTimeout(function(){inp.focus()},0);
+  return h('div',null,h('div',{cls:'row'},h('label',{cls:'lbl',text:'Code on the screen'}),inp,
+    h('p',{cls:'hint',text:"Six letters and numbers, shown under the QR on the screen's setup page."})),btn);
+}
+
+function signIn(){
+  var box=h('div',{cls:'gsi'}),err=h('p',{cls:'err'});
+  show(head(TITLE,'Sign in with your work Google account to set up a screen.'),box,err);
+  if(!D.googleClientId){err.textContent="Sign-in isn't set up on this server.";return}
+  var MSG={not_invited:"Your email isn't on the workspace yet. Ask the owner to invite you.",domain_blocked:"That domain isn't allowed.",disabled:'Your account is disabled.'};
+  var s=document.createElement('script');s.src='https://accounts.google.com/gsi/client';s.async=true;
+  s.onload=function(){
+    google.accounts.id.initialize({client_id:D.googleClientId,callback:function(r){
+      err.textContent='';
+      post('/api/auth/login',{credential:r.credential}).then(function(x){
+        if(x.ok){location.reload();return}
+        err.textContent=MSG[x.data.error]||('Sign-in failed ('+(x.data.error||x.status)+').');
+      },function(){err.textContent="Couldn't reach the server. Try again."});
+    }});
+    google.accounts.id.renderButton(box,{theme:'outline',size:'large',shape:'rectangular',width:280});
+  };
+  s.onerror=function(){err.textContent="Couldn't load Google sign-in. Check your connection and reload the page."};
+  document.head.appendChild(s);
+}
+
+function finished(name,by,fresh){
+  show(head(fresh?'Screen set up':'Already set up'),
+    note('ok',fresh?name+' is set up. The screen picks this up within a few seconds and starts playing its splash. Add content to it from the CMS.'
+                   :'This screen was set up as '+name+(by?' by '+by:'')+'. It starts playing within a few seconds of being set up.'),
+    h('div',{cls:'stack'},h('a',{cls:'btn',href:'/setup',text:'Set up another screen'}),h('a',{cls:'btn sec',href:'/',text:'Go to the CMS'})));
+}
+
+function form(){
+  var I=D.info,T=D.taxonomy,L=last(),scr=I.screen||{};
+  var cityOf={},regionOf={},storeById={};
+  T.cities.forEach(function(c){regionOf[c.code]=c.region});
+  T.stores.forEach(function(s){storeById[s.id]=s;cityOf[s.id]=s.city});
+  var store=h('select',{cls:'field'},h('option',{value:'',text:'Choose…'}));
+  T.cities.forEach(function(c){
+    var list=T.stores.filter(function(s){return s.city===c.code});if(!list.length)return;
+    var g=h('optgroup',{label:c.code});
+    list.forEach(function(s){g.appendChild(h('option',{value:s.id,text:s.kind==='office'?s.name+' · Office':s.name}))});
+    store.appendChild(g);
+  });
+  T.stores.forEach(function(s){if(!(s.city in regionOf))store.appendChild(h('option',{value:s.id,text:s.name}))});
+  var concept=h('select',{cls:'field'},h('option',{value:'',text:'None (city default)'}));
+  T.concepts.forEach(function(c){concept.appendChild(h('option',{value:c,text:c}))});
+  var floor=h('select',{cls:'field'},h('option',{value:'',text:'None'}));
+  T.floors.forEach(function(f){floor.appendChild(h('option',{value:f,text:f}))});
+  var table=h('select',{cls:'field'});
+  var name=h('input',{type:'text',cls:'field',maxlength:'40',autocomplete:'off',autocapitalize:'none',spellcheck:'false'});
+  var nameHint=h('p',{cls:'hint'}),nameWarn=h('p',{cls:'warn hide'}),err=h('p',{cls:'err'}),
+      btn=h('button',{cls:'btn',disabled:true,text:'Set up screen'});
+  var conceptRow=h('div',{cls:'row'},h('label',{cls:'lbl',text:'Concept'}),concept,h('p',{cls:'hint',text:"Sets the splash. Optional: with none, the screen plays the city's default."}));
+  var floorRow=h('div',{cls:'two'},
+    h('div',{cls:'row'},h('label',{cls:'lbl',text:'Floor (optional)'}),floor),
+    h('div',{cls:'row'},h('label',{cls:'lbl',text:'Table (optional)'}),table));
+  if(storeById[L.storeId])store.value=L.storeId;
+  if(L.concept)concept.value=L.concept;
+  if(L.floor)floor.value=L.floor;
+  var busy=false;
+  function fillTables(){
+    var keepT=table.value;table.innerHTML='';table.appendChild(h('option',{value:'',text:'None'}));
+    T.tables.forEach(function(t){if(floor.value&&t.indexOf(floor.value+'.')===0)table.appendChild(h('option',{value:t,text:t}))});
+    table.value=keepT;if(table.value!==keepT)table.value='';table.disabled=busy||!floor.value;
+  }
+  function state(){
+    var s=storeById[store.value],city=s?s.city:'',office=s&&s.kind==='office';
+    var cA=!!s&&!office&&T.multiConceptCities.indexOf(city)>=0,fA=!!s&&!office&&T.floorCities.indexOf(city)>=0;
+    conceptRow.className='row'+(cA?'':' hide');floorRow.className='two'+(fA?'':' hide');
+    fillTables();
+    var taken=(I.takenCodes||{})[store.value]||[],v=name.value.trim(),dup=v&&taken.some(function(t){return t.toLowerCase()===v.toLowerCase()});
+    nameHint.textContent=taken.length?'Already used at this store: '+taken.join(', '):"What the team calls this screen, e.g. B2 or gf.cs.L. It's how the screen shows in the CMS.";
+    nameWarn.textContent=dup?v+' is already used by another screen at this store. You can still use it, but the two will be hard to tell apart.':'';
+    nameWarn.className='warn'+(dup?'':' hide');nameHint.className='hint'+(dup?' hide':'');
+    btn.disabled=busy||!s||!regionOf[city]||!v;
+    return{s:s,city:city,cA:cA,fA:fA};
+  }
+  function submit(){
+    var st=state();if(btn.disabled)return;
+    busy=true;btn.disabled=true;btn.textContent='Setting up…';err.textContent='';
+    [store,concept,floor,table,name].forEach(function(e){e.disabled=true});
+    var body={region:regionOf[st.city],city:st.city,storeId:st.s.id,concept:st.cA?concept.value:'',
+              floor:st.fA?floor.value:'',table:st.fA?table.value:'',screenCode:name.value.trim()};
+    post('/api/setup/'+encodeURIComponent(D.code),body).then(function(x){
+      if(x.ok){keep({storeId:body.storeId,concept:body.concept,floor:body.floor});finished(x.data.name||body.screenCode,null,true);return}
+      if(x.status===404){show(head(TITLE),note('warn',EXPIRED(D.code)),entry());return}
+      if(x.status===409){finished(body.screenCode,null,false);return}
+      if(x.status===401){location.reload();return}
+      if(x.status===403){show(head(TITLE),note('warn',"Your account can't set up screens. Ask an admin for a role that can push to screens."));return}
+      fail((x.data&&(x.data.detail||x.data.error))||('Error '+x.status));
+    },function(){fail("Couldn't reach the server. Check your connection and try again.")});
+  }
+  function fail(m){busy=false;err.textContent=m;btn.textContent='Set up screen';[store,concept,floor,name].forEach(function(e){e.disabled=false});state()}
+  store.addEventListener('change',state);floor.addEventListener('change',state);name.addEventListener('input',state);
+  name.addEventListener('keydown',function(e){if(e.key==='Enter')submit()});
+  btn.addEventListener('click',submit);
+  var dev=[scr.deviceModel,scr.appVersion&&('app '+scr.appVersion+(scr.appFlavor==='legacy'?' (legacy)':'')),
+           scr.screenWidth&&scr.screenHeight&&(scr.screenWidth+'×'+scr.screenHeight)].filter(Boolean).join(' · ');
+  show(head(TITLE,'Pick where this screen is and give it a name. You can change any of this later from the CMS.'),
+    h('div',{cls:'dev'},h('span',{cls:'dot'+(scr.online?' on':'')}),
+      h('div',null,'Code ',h('span',{cls:'mono',text:D.code}),h('small',{text:dev||'Screen details not reported yet'}))),
+    h('div',{cls:'row'},h('label',{cls:'lbl',text:'Store or office'}),store),
+    conceptRow,floorRow,
+    h('div',{cls:'row'},h('label',{cls:'lbl',text:'Screen name'}),name,nameHint,nameWarn),
+    err,btn);
+  state();
+}
+
+if(!D.user)signIn();
+else if(!D.canSetUp)show(head(TITLE),note('warn',"Your account can't set up screens. Ask an admin for a role that can push to screens, then scan the code again."));
+else if(!D.code)show(head(TITLE,"Turn on the new screen and it shows a QR code. Scan it with your phone's camera, or type the code underneath it here."),entry());
+else if(D.error==='unknown')show(head(TITLE),note('warn',EXPIRED(D.code)),entry());
+else if(D.info&&D.info.status==='done'){var l=D.info.location||{};finished(l.screenCode||'this screen',D.info.doneBy,false)}
+else if(D.info)form();
+})();
+</script>
+</body>
+</html>

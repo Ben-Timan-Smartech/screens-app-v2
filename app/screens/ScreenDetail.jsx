@@ -926,8 +926,9 @@ const LogsModal = ({ deviceId, screenName, isLive, canEdit, onClose }) => {
   );
 };
 
-// LocationCard — v0.1.81. Edit a screen's location (region/city/store/concept/
-// screen code) from the CMS. Concept drives splash selection, so this is the
+// LocationCard — v0.1.81. Edit a screen's location (region/city/store/concept)
+// from the CMS. The screen code isn't here: it IS the screen's name, edited in
+// the page title (renaming updates both), so there's one place to change it. Concept drives splash selection, so this is the
 // CMS-side fix for a screen pulling the wrong splash. Saving flags the screen
 // locationSetByOperator server-side so the tablet's heartbeat can't overwrite
 // it. Cascading selects mirror onboarding (city filtered by region, store by
@@ -952,7 +953,6 @@ const LocationCard = ({ location, canEdit, onSave }) => {
     city:       location?.city || '',
     storeId:    location?.storeId || '',
     concept:    location?.concept || '',
-    screenCode: location?.screenCode || '',
   };
   const initKey = JSON.stringify(init);
   const [draft, setDraft] = React.useState(init);
@@ -1043,11 +1043,6 @@ const LocationCard = ({ location, canEdit, onSave }) => {
           </select>
         </LocField>
       )}
-      <LocField label="Screen code">
-        <input type="text" value={draft.screenCode} disabled={!canEdit || saving} maxLength={40}
-          onChange={e => set({ screenCode: e.target.value })}
-          style={{ ...LOC_SELECT_STYLE }} />
-      </LocField>
       <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
         <Button variant="primary" size="sm" disabled={!canEdit || !dirty || saving} onClick={save}>
           {saving ? 'Saving…' : 'Save location'}
@@ -1103,7 +1098,7 @@ const EditableTitle = ({ name, editSeed, canEdit, onSave }) => {
         {canEdit && (
           <button
             onClick={() => setEditing(true)}
-            title="Rename screen"
+            title="Rename screen (this is also its screen code)"
             style={{
               display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
               width: 24, height: 24, borderRadius: 4, color: 'var(--ink-4)',
@@ -1121,7 +1116,7 @@ const EditableTitle = ({ name, editSeed, canEdit, onSave }) => {
         ref={inputRef}
         value={draft}
         disabled={saving}
-        maxLength={80}
+        maxLength={40}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') { e.preventDefault(); commit(); }

@@ -4647,6 +4647,164 @@ SELF_EDIT_ACTIONS = (
 )
 ENFORCE_DEVICE_SECRET = os.environ.get("SCREENS_ENFORCE_DEVICE_SECRET", "0") == "1"
 
+# Phone setup. A tablet on its first-run setup screen asks for a short code
+# and shows it as a QR. Someone signed in to the CMS scans it, picks the store
+# and screen name on their phone, and the tablet collects that and carries on
+# exactly as if the form had been filled in on the tablet. Codes live in
+# memory only: they last 30 minutes, the CMS runs as a single instance, and a
+# restart just means the tablet asks for a new code. Nothing here writes to
+# disk on the poll path (/data is gcsfuse, and a write per poll would hit
+# GCS's per-object rate limit); the only save is the one _save_screens() when
+# a setup completes.
+#
+# Built for slow store Wi-Fi: the tablet long-polls (the server holds its
+# request until the phone finishes or SETUP_POLL_HOLD_SEC passes), so it makes
+# a couple of tiny requests a minute and hears about the setup at once. The
+# phone page is a few KB of plain HTML with its data inline, not the CMS app.
+SETUP_CODE_TTL_SEC = 30 * 60
+SETUP_DONE_KEEP_SEC = 10 * 60      # a finished setup waits this long for the tablet
+SETUP_POLL_HOLD_SEC = 20           # under the player's 30 s read timeout
+SETUP_MAX_HELD_POLLS = 8           # beyond this, answer at once (keeps request slots free)
+_SETUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I: read off a screen
+_SETUP_CODE_LEN = 6
+_SETUP_FIELDS = ("region", "city", "storeId", "concept", "floor", "table", "screenCode")
+_setup_codes: dict[str, dict] = {}   # code -> {deviceId, createdAt, expiresAt, location?, doneAt?, doneBy?}
+_SETUP_LOCK = threading.Lock()
+_SETUP_COND = threading.Condition(_SETUP_LOCK)   # notified when a setup completes
+_setup_held = {"polls": 0}         # long-polls currently being held
+
+# Built-in locations, for the phone-setup page (which doesn't load the CMS
+# app). Mirrors LOCATION_TAXONOMY in app/components/data.jsx and
+# LocationTaxonomy.kt in the player: keep the three in step. CMS-added stores
+# and offices come from _custom_stores.
+BUILTIN_CITIES = (
+    ("NYC", "USA"), ("LDN", "UK"), ("BER", "EU"), ("ROM", "EU"),
+    ("TOR", "CANADA"), ("GLB", "GLOBAL"),
+)
+BUILTIN_STORES = (
+    {"id": "tmrw-times-square",   "name": "tm:rw Times Square",            "city": "NYC"},
+    {"id": "smartech-selfridges", "name": "Smartech · Selfridges LDN",     "city": "LDN"},
+    {"id": "smartech-kadewe",     "name": "Smartech · KaDeWe",             "city": "BER"},
+    {"id": "tmrw-rinascente",     "name": "tm:rw · La Rinascente",         "city": "ROM"},
+    {"id": "tmrw-holt-yorkdale",  "name": "tm:rw · Holt Renfrew Yorkdale", "city": "TOR"},
+    {"id": "events",              "name": "Events",                        "city": "GLB"},
+    {"id": "test",                "name": "Test",                          "city": "GLB"},
+)
+BUILTIN_CONCEPTS = ("tmrw", "Smartech", "Playhouse", "Sanctuary", "Bikeshop",
+                    "The Track", "7EVN", "Cornershop", "tm:rw Cafe")
+BUILTIN_FLOORS = ("GF", "MEZ", "TF")
+BUILTIN_TABLES = ("GF.A", "MEZ.A", "TF.A", "GF.B")   # "<floor>.<letter>"
+MULTI_CONCEPT_CITIES = ("NYC", "LDN")                 # concept only asked for here
+FLOOR_CITIES = ("NYC",)                               # floor/table only asked for here
+
+
+def _setup_prune(now: float) -> None:
+    """Drop expired codes. Caller holds _SETUP_LOCK."""
+    for code in [c for c, e in _setup_codes.items() if e["expiresAt"] <= now]:
+        _setup_codes.pop(code, None)
+
+
+def _setup_code_for_device(device_id: str, now: float) -> tuple[str, dict]:
+    """The device's live code, or a fresh one. Caller holds _SETUP_LOCK."""
+    for code, entry in _setup_codes.items():
+        if entry["deviceId"] == device_id:
+            return code, entry
+    while True:
+        code = "".join(secrets.choice(_SETUP_ALPHABET) for _ in range(_SETUP_CODE_LEN))
+        if code not in _setup_codes:
+            break
+    entry = {"deviceId": device_id, "createdAt": now, "expiresAt": now + SETUP_CODE_TTL_SEC}
+    _setup_codes[code] = entry
+    return code, entry
+
+
+def _normalise_setup_code(raw: str) -> str:
+    """Accept 'abc-123', ' ABC123 ' etc. as typed on a phone."""
+    return re.sub(r"[^A-Za-z0-9]", "", raw or "").upper()
+
+
+def _clean_setup_location(body: dict) -> tuple[dict | None, str | None]:
+    """Validate a phone-setup location. Returns (location, error)."""
+    loc: dict = {}
+    for f in _SETUP_FIELDS:
+        v = body.get(f)
+        if v is None:
+            continue
+        if not isinstance(v, str):
+            return None, f"{f} must be a string"
+        v = v.strip()
+        if len(v) > (40 if f == "screenCode" else 80):
+            return None, f"{f} is too long"
+        if v:
+            loc[f] = v
+    for f in ("region", "city", "storeId", "screenCode"):
+        if f not in loc:
+            return None, f"{f} is required"
+    return loc, None
+
+
+def _setup_taxonomy() -> dict:
+    """Everything the phone page needs to draw the location form."""
+    builtin_ids = {st["id"] for st in BUILTIN_STORES}
+    with _STATE_LOCK:
+        custom = [
+            {"id": c.get("id"), "name": c.get("name") or c.get("id"),
+             "city": c.get("city") or "GLB", "kind": c.get("kind") or "retail"}
+            for c in _custom_stores.values()
+            if c.get("id") and c.get("id") not in builtin_ids
+        ]
+    return {
+        "cities":   [{"code": c, "region": r} for c, r in BUILTIN_CITIES],
+        "stores":   [dict(st, kind="retail") for st in BUILTIN_STORES]
+                    + sorted(custom, key=lambda c: c["name"].lower()),
+        "concepts": list(BUILTIN_CONCEPTS),
+        "floors":   list(BUILTIN_FLOORS),
+        "tables":   list(BUILTIN_TABLES),
+        "multiConceptCities": list(MULTI_CONCEPT_CITIES),
+        "floorCities": list(FLOOR_CITIES),
+    }
+
+
+def _setup_info(code: str) -> dict | None:
+    """What the phone shows for a code: which tablet it is (so you can check
+    it's the one in front of you) and the screen names already used at each
+    store, for a duplicate warning. None for an unknown or expired code."""
+    now = time.time()
+    with _SETUP_LOCK:
+        _setup_prune(now)
+        entry = dict(_setup_codes.get(code) or {})
+    if not entry:
+        return None
+    device_id = entry["deviceId"]
+    taken: dict[str, set] = {}
+    with _STATE_LOCK:
+        s = dict(_screens.get(device_id) or {})
+        for other_id, other in _screens.items():
+            if other_id == device_id:
+                continue
+            oloc = other.get("location") or {}
+            if oloc.get("storeId") and oloc.get("screenCode"):
+                taken.setdefault(oloc["storeId"], set()).add(oloc["screenCode"])
+    last = s.get("lastHeartbeat") or 0
+    return {
+        "code":      code,
+        "status":    "done" if entry.get("location") else "waiting",
+        "expiresIn": int(entry["expiresAt"] - now),
+        "doneBy":    entry.get("doneBy"),
+        "location":  entry.get("location"),
+        "screen": {
+            "deviceModel":  s.get("deviceModel"),
+            "appVersion":   s.get("appVersion"),
+            "appFlavor":    s.get("appFlavor"),
+            "screenWidth":  s.get("screenWidth"),
+            "screenHeight": s.get("screenHeight"),
+            "orientation":  s.get("orientation"),
+            "online":       bool(last) and (now - last) < 120,
+        },
+        "takenCodes": {k: sorted(v) for k, v in taken.items()},
+    }
+
+
 # v0.1.85: offline-screen alerting. When a screen that was online drops offline
 # past a grace window it's logged to the activity feed and (if a webhook is
 # configured) pushed to Slack/Discord/Mattermost; a recovery notice fires when
@@ -5360,6 +5518,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # re-trigger a download when the in-app updater stalls.
         if raw_path in ("/download", "/install"):
             self._serve_download_page(); return
+        # Phone setup: the QR on a new tablet's setup screen points here. A
+        # few KB of plain HTML with its data inline (see _serve_setup_page),
+        # not the CMS app, so it opens quickly on a phone with a weak signal.
+        m_setup = re.match(r"^/setup(?:/([A-Za-z0-9-]{1,16}))?$", raw_path)
+        if m_setup:
+            self._serve_setup_page(_normalise_setup_code(m_setup.group(1) or "")); return
         super().do_GET()
 
     def do_HEAD(self) -> None:
@@ -6044,6 +6208,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/time":
             self._send_json({"nowMs": round(time.time() * 1000, 1)},
                             extra_headers=[("Cache-Control", "no-store")])
+            return
+
+        # Phone setup: what the phone page shows for a code, as JSON (the page
+        # itself gets the same data inline; see _serve_setup_page).
+        m_setup = re.match(r"^/api/setup/([A-Za-z0-9-]{4,16})$", path)
+        if m_setup:
+            if self._require_perm("screens.push") is None:
+                return
+            info = _setup_info(_normalise_setup_code(m_setup.group(1)))
+            if info is None:
+                self._send_json({"error": "unknown_code"}, status=404); return
+            self._send_json({**info, "taxonomy": _setup_taxonomy()})
             return
 
         if path == "/api/auth/me":
@@ -7018,6 +7194,123 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                              "skipped": [x.get("id") if isinstance(x, dict) else None for x in skipped]})
             return
 
+        # Phone setup, tablet side. Body: { deviceId, code?, waitSec?, ack? }.
+        # The tablet calls this in a loop while its setup screen is showing. It
+        # must present the deviceSecret it was issued at /register (it
+        # registers before setup, so it always has one); new endpoint, so no
+        # grace for older tablets. Answers with the code to show as a QR while
+        # waiting, or the location once someone has filled it in on a phone.
+        # Long-poll: when the tablet is already showing the current code
+        # (`code` matches) and asks for waitSec, the request is held until the
+        # setup completes or the wait runs out, so a slow link carries a couple
+        # of tiny requests a minute instead of one every few seconds. The
+        # tablet acks with { ack: <code> } once it has saved the location.
+        if path == "/api/setup/poll":
+            device_id = body.get("deviceId")
+            if not isinstance(device_id, str) or not device_id:
+                self._send_json({"error": "missing_device_id"}, status=400); return
+            with _STATE_LOCK:
+                expected = (_screens.get(device_id) or {}).get("deviceSecret") or ""
+            provided = self.headers.get("X-Device-Secret") or ""
+            if not expected:
+                # Not registered (yet) on this server: the tablet re-registers
+                # and tries again.
+                self._send_json({"error": "not_registered"}, status=404); return
+            if not hmac.compare_digest(provided.encode(), expected.encode()):
+                self._send_json({"error": "bad_device_secret"}, status=403); return
+            try:
+                wait = max(0.0, min(float(body.get("waitSec") or 0), SETUP_POLL_HOLD_SEC))
+            except (TypeError, ValueError):
+                wait = 0.0
+            shown = _normalise_setup_code(body.get("code") or "")
+            now = time.time()
+            with _SETUP_COND:
+                _setup_prune(now)
+                ack = _normalise_setup_code(body.get("ack") or "")
+                if ack:
+                    entry = _setup_codes.get(ack)
+                    if entry and entry["deviceId"] == device_id:
+                        _setup_codes.pop(ack, None)
+                    self._send_json({"status": "acked"}); return
+                code, entry = _setup_code_for_device(device_id, now)
+                if (wait and shown == code and not entry.get("location")
+                        and _setup_held["polls"] < SETUP_MAX_HELD_POLLS):
+                    _setup_held["polls"] += 1
+                    try:
+                        _SETUP_COND.wait_for(
+                            lambda: bool(entry.get("location")) or _setup_codes.get(code) is not entry,
+                            timeout=min(wait, max(0.0, entry["expiresAt"] - now)),
+                        )
+                    finally:
+                        _setup_held["polls"] -= 1
+                    now = time.time()
+                    _setup_prune(now)
+                    # Expired while held: hand out the next code straight away.
+                    code, entry = _setup_code_for_device(device_id, now)
+                if entry.get("location"):
+                    self._send_json({"status": "done", "code": code,
+                                     "location": entry["location"]}); return
+                expires_at = entry["expiresAt"]
+            public = (auth.PUBLIC_URL or "").rstrip("/") \
+                or f"http://{self.headers.get('Host') or 'localhost'}"
+            self._send_json({
+                "status":    "waiting",
+                "code":      code,
+                "url":       f"{public}/setup/{code}",
+                "expiresIn": int(expires_at - now),
+            })
+            return
+
+        # Phone setup, CMS side. Body: the location (region, city, storeId,
+        # screenCode required; concept, floor, table optional). Needs the same
+        # permission as editing a screen's location in the CMS.
+        m_setup = re.match(r"^/api/setup/([A-Za-z0-9-]{4,16})$", path)
+        if m_setup:
+            user = self._require_perm("screens.push")
+            if user is None:
+                return
+            code = _normalise_setup_code(m_setup.group(1))
+            loc, err = _clean_setup_location(body)
+            if err:
+                self._send_json({"error": "bad_location", "detail": err}, status=400); return
+            now = time.time()
+            with _SETUP_COND:
+                _setup_prune(now)
+                entry = _setup_codes.get(code)
+                if not entry:
+                    self._send_json({"error": "unknown_code"}, status=404); return
+                if entry.get("location"):
+                    self._send_json({"error": "already_done"}, status=409); return
+                entry["location"] = loc
+                entry["doneAt"] = now
+                entry["doneBy"] = user.get("display_name")
+                # Leave the tablet a short window to collect it.
+                entry["expiresAt"] = now + SETUP_DONE_KEEP_SEC
+                device_id = entry["deviceId"]
+                _SETUP_COND.notify_all()       # answers the tablet's held poll now
+            # The screen's name is its screen code (one value, edited in one
+            # place). Any older CMS rename or location override is replaced:
+            # the tablet reports this same location from now on.
+            name = loc["screenCode"]
+            with _STATE_LOCK:
+                s = _screens.get(device_id)
+                if s is not None:
+                    s["location"] = dict(loc)
+                    s.pop("locationSetByOperator", None)
+                    s.pop("nameSetByOperator", None)
+                    s["name"] = name
+                    _save_screens()
+            _log_activity(
+                kind="register",
+                text=f"{name} set up from a phone",
+                who=user.get("display_name"),
+                icon="check",
+                tone="ok",
+                target=device_id,
+            )
+            self._send_json({"ok": True, "name": name})
+            return
+
         if path == "/api/screens/register":
             device_id = body.get("deviceId") or "unknown"
             _note_player_start(self._client_ip())
@@ -7028,16 +7321,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 # registration. A tablet re-registers on every app relaunch
                 # / update with its *local* name — without this, the operator
                 # rename would silently revert on the next restart.
-                name = (
-                    (prev.get("name") if prev.get("nameSetByOperator") else None)
-                    or body.get("name")
-                    or device_id
-                )
                 # v0.1.81: a CMS location edit (locationSetByOperator) wins over
                 # whatever the tablet re-reports on re-registration too.
                 location = (
                     prev.get("location") if prev.get("locationSetByOperator")
                     else body.get("location")
+                )
+                # The name is the screen code. A screen renamed in the CMS
+                # before name and code were merged keeps that name until it's
+                # next edited.
+                name = (
+                    (prev.get("name") if prev.get("nameSetByOperator") else None)
+                    or ((location or {}).get("screenCode") if isinstance(location, dict) else None)
+                    or body.get("name")
+                    or device_id
                 )
                 _screens[device_id] = {
                     **prev,
@@ -7308,6 +7605,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     if key == "location" and s.get("locationSetByOperator"):
                         continue
                     s[key] = val
+                # The name is the screen code (see register).
+                if not s.get("nameSetByOperator"):
+                    _loc = s.get("location")
+                    _code = _loc.get("screenCode") if isinstance(_loc, dict) else None
+                    if _code:
+                        s["name"] = _code
                 # v0.2.25: how the player's sync is going (see _clean_sync_report).
                 sync_report = _clean_sync_report(body.get("sync"))
                 if sync_report is not None:
@@ -7689,12 +7992,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # Reject collisions with known built-in ids so a custom
             # entry can't shadow a real retail store the picker
             # already shows.
-            builtin_ids = {
-                "tmrw-times-square", "smartech-selfridges",
-                "smartech-kadewe", "tmrw-rinascente",
-                "tmrw-holt-yorkdale",
-                "events", "test",
-            }
+            builtin_ids = {st["id"] for st in BUILTIN_STORES}
             with _STATE_LOCK:
                 if raw_id in builtin_ids:
                     self._send_json({"error": "reserved_id"}, status=409); return
@@ -8791,18 +9089,28 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     # see /api/screens/heartbeat + /api/screens/register.
                     # Operator-only (not in the self-edit list above, so this
                     # required screens.push). Works on offline screens too.
+                    #
+                    # A screen's name IS its screen code: one value, edited in
+                    # one place. Renaming sets location.screenCode too (flagged
+                    # locationSetByOperator like any CMS location edit, so the
+                    # tablet's own report doesn't put the old code back) and
+                    # drops the old separate-name override.
                     raw_name = body.get("name")
                     if not isinstance(raw_name, str):
                         self.send_error(400, "name must be a string"); return
-                    new_name = raw_name.strip()[:80]
+                    new_name = raw_name.strip()[:40]
                     if not new_name:
                         self.send_error(400, "name cannot be empty"); return
                     s = _screens.get(device_id)
                     if not s:
                         self.send_error(404, "Unknown screen"); return
                     old_name = s.get("name") or device_id
+                    loc = dict(s.get("location") or {})
+                    loc["screenCode"] = new_name
+                    s["location"] = loc
+                    s["locationSetByOperator"] = True
                     s["name"] = new_name
-                    s["nameSetByOperator"] = True
+                    s.pop("nameSetByOperator", None)
                     _save_screens()
                     if new_name != old_name:
                         _log_activity(
@@ -8850,6 +9158,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         self.send_error(400, "No location fields supplied"); return
                     s["location"] = loc
                     s["locationSetByOperator"] = True
+                    # The name is the screen code (see the rename action above).
+                    if "screenCode" in body and loc.get("screenCode"):
+                        s["name"] = loc["screenCode"]
+                        s.pop("nameSetByOperator", None)
                     _save_screens()
                     screen_name = s.get("name") or device_id
                     _log_activity(
@@ -9301,6 +9613,55 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             who=actor["display_name"],
         )
         self._send_json({"ok": True})
+
+    def _serve_setup_page(self, code: str) -> None:
+        """Phone setup page: /setup (type a code) and /setup/<code> (the QR).
+
+        Built for a phone on slow store Wi-Fi or a weak signal: one request
+        returns everything. The page is app/phone-setup.html (about 5 KB
+        gzipped, no CMS app, no web fonts) with this request's data dropped in
+        as JSON: who's signed in, which tablet the code belongs to, and the
+        store list. Signing in loads Google's script only when it's needed.
+        Needs the same permission as editing a screen's location."""
+        user = self._current_user()
+        can = bool(user) and auth.has_permission(user, "screens.push")
+        data: dict = {
+            "code":           code,
+            "user":           {"name": user.get("display_name")} if user else None,
+            "canSetUp":       can,
+            "googleClientId": auth.GOOGLE_CLIENT_ID or None,
+            "info":           None,
+            "taxonomy":       None,
+            "error":          None,
+        }
+        if can and code:
+            info = _setup_info(code)
+            if info is None:
+                data["error"] = "unknown"
+            else:
+                data["info"] = info
+                if info["status"] == "waiting":
+                    data["taxonomy"] = _setup_taxonomy()
+        try:
+            template = (APP_DIR / "phone-setup.html").read_text(encoding="utf-8")
+        except OSError:
+            self.send_error(500, "Setup page missing"); return
+        # Safe inside <script>: no "</script>" or "<!--" can be formed.
+        blob = json.dumps(data, separators=(",", ":")).replace("<", chr(92) + "u003c")   # i.e. the JSON escape for "<"
+        body = template.replace("__DATA__", blob).encode("utf-8")
+        gzipped = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        if gzipped:
+            import gzip as _gzip
+            body = _gzip.compress(body, compresslevel=6)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding, Cookie")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _serve_download_page(self) -> None:
         """Public, sign-in-free landing page for installing the player APK.
