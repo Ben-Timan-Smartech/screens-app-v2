@@ -2559,6 +2559,133 @@ class PlayerRepository(
         }.onFailure { LogBuffer.w(TAG, "Register failed: ${it.message}") }
     }
 
+    // ── Phone setup ────────────────────────────────────────────────
+    // The first-run setup screen shows a QR. Someone signed in to the CMS
+    // scans it, picks the store and screen code on their phone, and we pick
+    // that up here. The server holds the code in memory; see /api/setup/poll.
+
+    @Serializable
+    data class PhoneSetupLocation(
+        val region: String? = null,
+        val city: String? = null,
+        val storeId: String? = null,
+        val concept: String? = null,
+        val floor: String? = null,
+        val table: String? = null,
+        val screenCode: String? = null,
+    )
+
+    /** POST /api/setup/poll's answer: "waiting" with a code and URL for the
+     *  QR, or "done" with the location entered on the phone. */
+    @Serializable
+    data class PhoneSetupPoll(
+        val status: String = "",
+        val code: String? = null,
+        val url: String? = null,
+        val expiresIn: Int? = null,
+        val location: PhoneSetupLocation? = null,
+    )
+
+    @Serializable
+    private data class PhoneSetupError(val error: String? = null)
+
+    /** Last time a failed setup poll made us re-register. Registering saves
+     *  the screens file on the server, so it must never run on every poll. */
+    @Volatile private var lastSetupReRegisterMs = 0L
+
+    /**
+     * One tick of phone setup. The setup screen calls this every few seconds.
+     * Returns null when there's no server, it can't be reached, or it doesn't
+     * offer phone setup; the setup screen then just shows the on-tablet form.
+     * The poll itself writes nothing on the server.
+     */
+    suspend fun pollPhoneSetup(): PhoneSetupPoll? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        if (DemoMode.isActive) return@withContext null
+        val base = store.liveServerUrl.first()?.trimEnd('/')
+        if (base.isNullOrBlank()) return@withContext null
+        // Registration at startup issues the device secret this call needs.
+        // If that failed (offline at boot), try again, at most once a minute.
+        if (store.deviceSecret.first().isNullOrBlank()) {
+            maybeReRegisterForSetup(base)
+            if (store.deviceSecret.first().isNullOrBlank()) return@withContext null
+        }
+        val deviceId = store.ensureDeviceId()
+        var reRegister = false
+        val result = runCatching {
+            val req = Request.Builder()
+                .url("$base/api/setup/poll")
+                .post("""{"deviceId": ${q(deviceId)}}""".toRequestBody("application/json".toMediaType()))
+                .withDeviceSecret()
+                .build()
+            httpClient.newCall(req).execute().use { r ->
+                val raw = r.body?.string().orEmpty()
+                if (r.isSuccessful) {
+                    liveJson.decodeFromString(PhoneSetupPoll.serializer(), raw)
+                } else {
+                    // Only these two mean "the server doesn't recognise us";
+                    // anything else (an older server's 404 page, a 5xx) is not
+                    // fixed by registering again.
+                    val err = runCatching {
+                        liveJson.decodeFromString(PhoneSetupError.serializer(), raw).error
+                    }.getOrNull()
+                    reRegister = err == "not_registered" || err == "bad_device_secret"
+                    null
+                }
+            }
+        }.getOrNull()
+        if (reRegister) maybeReRegisterForSetup(base)
+        result
+    }
+
+    private suspend fun maybeReRegisterForSetup(base: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastSetupReRegisterMs != 0L && now - lastSetupReRegisterMs < 60_000) return
+        lastSetupReRegisterMs = now
+        registerLive(base)
+    }
+
+    /**
+     * Save a location entered on a phone and get playing. Runs on the
+     * repository's own scope: saving the location ends the setup screen, which
+     * cancels anything running in its composition.
+     */
+    fun completePhoneSetup(code: String, loc: PhoneSetupLocation) {
+        liveScope.launch {
+            LogBuffer.i(
+                TAG,
+                "Phone setup: ${loc.region}/${loc.city}/${loc.storeId}" +
+                    (loc.concept?.let { "/$it" } ?: "") +
+                    (loc.floor?.let { "/$it" } ?: "") +
+                    (loc.table?.let { "/$it" } ?: "") +
+                    "/${loc.screenCode}",
+            )
+            store.applySetupLocation(
+                region = loc.region, city = loc.city, storeId = loc.storeId,
+                concept = loc.concept, floor = loc.floor, table = loc.table,
+                screenCode = loc.screenCode,
+            )
+            // Tell the server we have it, so it drops the code. Best-effort:
+            // unacknowledged, it expires by itself in 10 minutes.
+            runCatching {
+                val base = store.liveServerUrl.first()?.trimEnd('/') ?: return@runCatching
+                val deviceId = store.ensureDeviceId()
+                val req = Request.Builder()
+                    .url("$base/api/setup/poll")
+                    .post("""{"deviceId": ${q(deviceId)}, "ack": ${q(code)}}""".toRequestBody("application/json".toMediaType()))
+                    .withDeviceSecret()
+                    .build()
+                httpClient.newCall(req).execute().close()
+            }.onFailure { LogBuffer.w(TAG, "Phone setup ack failed: ${it.message}") }
+            // Same follow-up as the on-tablet Register button, so the splash
+            // for the new location turns up straight away rather than at the
+            // next poll.
+            runCatching {
+                refreshSettings()
+                refreshPlaylist()
+            }.onFailure { LogBuffer.w(TAG, "Initial sync after phone setup failed (will retry)", it) }
+        }
+    }
+
     /**
      * Continuous polling loop. Started once from [com.smartech.screens.ScreensApp].
      * Sleep cadence reads from [pollMode] on every tick — values are

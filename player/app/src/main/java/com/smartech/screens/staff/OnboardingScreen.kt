@@ -29,6 +29,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -84,6 +86,26 @@ fun OnboardingScreen(
         while (true) {
             repository.refreshStores()
             delay(30_000)
+        }
+    }
+
+    // Phone setup: ask the server for a code to show as a QR, and keep asking
+    // every few seconds. Once someone has filled the location in on their
+    // phone the answer carries it; completePhoneSetup saves it, which ends
+    // this screen. Null (no server, or one without phone setup) leaves just
+    // the on-tablet form. Re-keyed on the server URL like the loop above.
+    var phoneSetup by remember { mutableStateOf<PlayerRepository.PhoneSetupPoll?>(null) }
+    LaunchedEffect(serverUrl) {
+        while (true) {
+            val r = repository.pollPhoneSetup()
+            val loc = r?.location
+            val doneCode = r?.code
+            if (r?.status == "done" && loc != null && doneCode != null) {
+                repository.completePhoneSetup(doneCode, loc)
+                break
+            }
+            phoneSetup = r?.takeIf { it.status == "waiting" && !it.code.isNullOrBlank() && !it.url.isNullOrBlank() }
+            delay(3_000)
         }
     }
 
@@ -158,6 +180,17 @@ fun OnboardingScreen(
                 ),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
+            item {
+                PhoneSetupCard(setup = phoneSetup, compact = compact)
+            }
+
+            item {
+                Text(
+                    "Or set it up on this screen".uppercase(),
+                    color = Muted, fontSize = 11.sp, letterSpacing = 1.6.sp,
+                )
+            }
+
             item {
                 Text("Connect to the demo server", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(6.dp))
@@ -306,6 +339,91 @@ fun OnboardingScreen(
         }
         },
     )
+}
+
+/**
+ * "Set up from your phone": the QR for the phone-setup page, plus the short
+ * code and address for anyone who'd rather type it. Shown while the server
+ * has handed us a code; before that (still connecting, or a server without
+ * phone setup) it's a one-line note and the on-tablet form below does the job.
+ */
+@Composable
+private fun PhoneSetupCard(setup: PlayerRepository.PhoneSetupPoll?, compact: Boolean) {
+    val url = setup?.url
+    val code = setup?.code
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White)
+            .border(1.dp, BoneLine, RoundedCornerShape(12.dp))
+            .padding(if (compact) 16.dp else 24.dp),
+    ) {
+        Text("Set up from your phone", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(6.dp))
+        if (url == null || code == null) {
+            Text(
+                "Connecting to the server. A QR code to scan with your phone appears here once it's reached.",
+                color = Muted, fontSize = 14.sp,
+            )
+        } else {
+            Spacer(Modifier.height(12.dp))
+            PhoneSetupReady(url = url, code = code, compact = compact)
+        }
+    }
+}
+
+@Composable
+private fun PhoneSetupReady(url: String, code: String, compact: Boolean) {
+    if (compact) {
+        QrCode(content = url, size = 168.dp)
+        Spacer(Modifier.height(16.dp))
+        PhoneSetupDetails(url = url, code = code, compact = true)
+    } else {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            QrCode(content = url, size = 196.dp)
+            Spacer(Modifier.width(28.dp))
+            Box(Modifier.weight(1f)) { PhoneSetupDetails(url = url, code = code, compact = false) }
+        }
+    }
+}
+
+@Composable
+private fun PhoneSetupDetails(url: String, code: String, compact: Boolean) {
+    // "https://screens.smartechworld.com/setup/ABC234" -> "screens.smartechworld.com/setup"
+    val typedAddress = url.substringAfter("://").substringBefore("/setup/") + "/setup"
+    val pretty = if (code.length == 6) code.substring(0, 3) + " " + code.substring(3) else code
+    Column {
+        Text(
+            "Scan this with your phone's camera and sign in to the CMS. " +
+                "Then pick the store and give the screen a code. " +
+                "This screen starts by itself a few seconds later.",
+            color = Muted, fontSize = 14.sp,
+        )
+        Spacer(Modifier.height(16.dp))
+        Text("No camera? Go to $typedAddress and enter", color = Muted, fontSize = 13.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            pretty, color = Ink, fontSize = if (compact) 26.sp else 32.sp,
+            fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium,
+            letterSpacing = 3.sp,
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val pulse = rememberInfiniteTransition(label = "phoneSetupPulse")
+            val alpha by pulse.animateFloat(
+                initialValue = 0.35f, targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+                label = "phoneSetupPulseAlpha",
+            )
+            Box(
+                Modifier.size(8.dp).clip(CircleShape)
+                    .background(Color(0xFFB7791F).copy(alpha = alpha)),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("Waiting for your phone", color = Muted, fontSize = 13.sp)
+        }
+    }
 }
 
 /**

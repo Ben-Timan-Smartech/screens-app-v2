@@ -293,6 +293,26 @@ class DeviceStore(private val context: Context) {
     suspend fun setLocTable(value: String?)      { editStr(Keys.LocTable, value) }
     suspend fun setLocScreenCode(value: String?) { editStr(Keys.LocScreenCode, value) }
 
+    /**
+     * Phone setup: save the whole location someone entered on their phone in a
+     * single edit. One write means [isOnboarded] flips once, with concept and
+     * floor already in place, instead of passing through half-filled states.
+     */
+    suspend fun applySetupLocation(
+        region: String?, city: String?, storeId: String?, concept: String?,
+        floor: String?, table: String?, screenCode: String?,
+    ) {
+        context.dataStore.edit { prefs ->
+            putOrRemove(prefs, Keys.LocRegion, region)
+            putOrRemove(prefs, Keys.LocCity, city)
+            putOrRemove(prefs, Keys.LocStoreId, storeId)
+            putOrRemove(prefs, Keys.LocConcept, concept)
+            putOrRemove(prefs, Keys.LocFloor, floor)
+            putOrRemove(prefs, Keys.LocTable, table)
+            putOrRemove(prefs, Keys.LocScreenCode, screenCode)
+        }
+    }
+
     suspend fun setLiveServerUrl(value: String?) {
         // Normalise — strip trailing slashes, prepend a scheme if missing,
         // and upgrade http:// to https:// for any host that isn't a private

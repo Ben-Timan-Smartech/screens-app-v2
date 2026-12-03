@@ -167,6 +167,9 @@ const Router = () => {
       return <Users />;
     case 'tablet':
       return <TabletFrame />;
+    case 'setup':
+      // Phone setup: where a new screen's QR lands (/setup/<code>).
+      return <PhoneSetup code={rest[0] || ''} />;
     default:
       return <NotFound />;
   }
