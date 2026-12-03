@@ -2524,10 +2524,9 @@ class PlayerRepository(
     /** First-time-seen handshake. Cheap to call repeatedly. */
     private suspend fun registerLive(base: String) {
         val deviceId = store.ensureDeviceId()
-        val name = listOfNotNull(
-            store.locStoreId.first(),
-            store.locScreenCode.first(),
-        ).joinToString(" · ").ifBlank { "Demo tablet" }
+        // The screen's name is its screen code (the server and CMS treat them
+        // as one value).
+        val name = store.locScreenCode.first()?.takeIf { it.isNotBlank() } ?: "Demo tablet"
         val body = """
             {
               "deviceId": "$deviceId",
@@ -2594,12 +2593,17 @@ class PlayerRepository(
     @Volatile private var lastSetupReRegisterMs = 0L
 
     /**
-     * One tick of phone setup. The setup screen calls this every few seconds.
+     * One round of phone setup. Pass the code already on screen and a
+     * [waitSec] (up to 20) and the server holds the request until someone
+     * finishes the setup on their phone or the wait runs out: on slow store
+     * Wi-Fi that's a couple of tiny requests a minute, and the setup lands the
+     * moment it's saved. Without a code (first call, or after a failure) it
+     * answers at once so the QR shows quickly.
      * Returns null when there's no server, it can't be reached, or it doesn't
      * offer phone setup; the setup screen then just shows the on-tablet form.
      * The poll itself writes nothing on the server.
      */
-    suspend fun pollPhoneSetup(): PhoneSetupPoll? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    suspend fun pollPhoneSetup(shownCode: String? = null, waitSec: Int = 0): PhoneSetupPoll? = kotlinx.coroutines.withContext(Dispatchers.IO) {
         if (DemoMode.isActive) return@withContext null
         val base = store.liveServerUrl.first()?.trimEnd('/')
         if (base.isNullOrBlank()) return@withContext null
@@ -2614,7 +2618,10 @@ class PlayerRepository(
         val result = runCatching {
             val req = Request.Builder()
                 .url("$base/api/setup/poll")
-                .post("""{"deviceId": ${q(deviceId)}}""".toRequestBody("application/json".toMediaType()))
+                .post(
+                    ("""{"deviceId": ${q(deviceId)}, "code": ${qOrNull(shownCode)}, "waitSec": $waitSec}""")
+                        .toRequestBody("application/json".toMediaType()),
+                )
                 .withDeviceSecret()
                 .build()
             httpClient.newCall(req).execute().use { r ->

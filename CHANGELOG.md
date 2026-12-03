@@ -118,11 +118,20 @@ Rules:
   "B BOX FOR KIDS"). No app update needed.
 - **Set up a new screen from your phone.** A new screen's setup page now shows
   a QR code. Scan it, sign in to the CMS, pick the store and give the screen a
-  code, and the screen starts by itself a few seconds later. No camera? Go to
+  name, and the screen starts by itself a few seconds later. No camera? Go to
   screens.smartechworld.com/setup and type the six-letter code from the screen.
-  Setting up a row of screens at one store remembers the store, so each one
-  after the first is just the code. The on-screen form still works as before.
-  Needs this player version on the screen.
+  Built for slow connections: the phone page is one small download (about 6 KB)
+  rather than the whole CMS, and while it waits the screen checks in a couple
+  of times a minute instead of every few seconds. Setting up a row of screens
+  at one store remembers the store, so each one after the first is just the
+  name. The on-screen form still works as before. Needs this player version on
+  the screen.
+- **A screen has one name.** The screen code and the screen's name in the CMS
+  were two separate things, so renaming meant changing both. Now they're the
+  same: rename a screen at the top of its page and its code changes with it.
+  The "Screen code" box has gone from the Location card, and the tablet calls
+  it "Screen name" too. Screens renamed before this keep their name until
+  they're next edited.
 
 ## v0.2.24
 

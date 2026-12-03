@@ -109,7 +109,7 @@ fun LocationPicker(
         LpDropdownRow("Floor", floor, LocationTaxonomy.floors.map { it to it }, onFloor)
         LpDivider()
     }
-    LpEditableRow("Screen Code", screenCode.orEmpty(), placeholder = "e.g. GF.A.1 or A1",
+    LpEditableRow("Screen name", screenCode.orEmpty(), placeholder = "e.g. B2 or gf.cs.L",
         onSave = onScreenCode,
         required = showRequiredMarkers)
 }

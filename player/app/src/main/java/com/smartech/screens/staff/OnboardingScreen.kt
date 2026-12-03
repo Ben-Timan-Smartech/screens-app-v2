@@ -85,7 +85,8 @@ fun OnboardingScreen(
     LaunchedEffect(serverUrl) {
         while (true) {
             repository.refreshStores()
-            delay(30_000)
+            // Every 2 minutes, not 30 s: setup can sit on slow Wi-Fi for a while.
+            delay(120_000)
         }
     }
 
@@ -94,18 +95,39 @@ fun OnboardingScreen(
     // phone the answer carries it; completePhoneSetup saves it, which ends
     // this screen. Null (no server, or one without phone setup) leaves just
     // the on-tablet form. Re-keyed on the server URL like the loop above.
+    //
+    // Built for slow store Wi-Fi: once a code is on screen each request is a
+    // long-poll the server holds for up to 20 s, so the screen makes a couple
+    // of tiny requests a minute and hears about the setup straight away. If
+    // the server answers quickly anyway (an older server, or it's busy) we
+    // wait before asking again, and failures back off to once a minute.
     var phoneSetup by remember { mutableStateOf<PlayerRepository.PhoneSetupPoll?>(null) }
     LaunchedEffect(serverUrl) {
+        var failures = 0
         while (true) {
-            val r = repository.pollPhoneSetup()
+            val shown = phoneSetup?.code
+            val started = android.os.SystemClock.elapsedRealtime()
+            val r = repository.pollPhoneSetup(shownCode = shown, waitSec = if (shown != null) 20 else 0)
             val loc = r?.location
             val doneCode = r?.code
             if (r?.status == "done" && loc != null && doneCode != null) {
                 repository.completePhoneSetup(doneCode, loc)
                 break
             }
-            phoneSetup = r?.takeIf { it.status == "waiting" && !it.code.isNullOrBlank() && !it.url.isNullOrBlank() }
-            delay(3_000)
+            val waiting = r?.takeIf { it.status == "waiting" && !it.code.isNullOrBlank() && !it.url.isNullOrBlank() }
+            if (waiting == null) {
+                failures++
+                if (failures >= 3) phoneSetup = null      // hide a QR that may be stale
+                delay(minOf(60_000L, 5_000L shl minOf(failures - 1, 4)))
+                continue
+            }
+            failures = 0
+            val codeChanged = waiting.code != shown
+            phoneSetup = waiting
+            val tookMs = android.os.SystemClock.elapsedRealtime() - started
+            // A held poll comes back after ~20 s: ask again straight away. A
+            // quick answer means the server didn't hold it, so don't hammer.
+            if (!codeChanged && tookMs < 5_000) delay(15_000)
         }
     }
 
@@ -230,7 +252,7 @@ fun OnboardingScreen(
                 Text("Where is this screen?", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Pick the store or office, then give this screen a code. " +
+                    "Pick the store or office, then give this screen a name. " +
                         "Concept and floor are optional.",
                     color = Muted, fontSize = 14.sp,
                 )
