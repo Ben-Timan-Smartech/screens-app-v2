@@ -19,7 +19,7 @@ Every result is checked against the recipe before it's stored.
 
 - **Copies** are written as `v/<sha256>.mp4`. They're immutable and cached for a year.
 - **Records** are written as `copies/<driveId>.json`. The facts are also in the object metadata, so one listing loads them all.
-- **Failures** are written as `errors/<driveId>.json`, and the job carries on with the next file.
+- **Failures** are written as `errors/<driveId>.json`, and the job carries on with the next file. A file that failed is tried again after a day, or straight away if the file or the recipe changes, so the hourly run doesn't re-encode a broken file every hour. A file asked for by ID (`SCREEN_COPIES_DRIVE_IDS`) is always tried.
 - **Skipped:** names containing "LED" (LED-panel masters), and `old` / `archive` / `raw` folders, as in the library scan.
 - **Big originals are never downloaded into `/tmp`**, which is memory on Cloud Run. ffmpeg reads Drive over HTTPS with Range requests.
 - **Tasks:** files are shared between tasks by a hash of the Drive ID. Re-running is safe.

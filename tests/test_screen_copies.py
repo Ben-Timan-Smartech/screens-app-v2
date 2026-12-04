@@ -92,6 +92,44 @@ class SkipLogic(unittest.TestCase):
         self.assertFalse(job.is_current({"sourceBytes": "99", "recipeVersion": "3"}, f, 3))
 
 
+class RetryLogic(unittest.TestCase):
+    """A failed file isn't re-encoded every hour (04/12/2026)."""
+    f = {"id": "d1", "md5Checksum": "aaa", "size": "100"}
+    fp = job.recipe_fingerprint(RECIPE)
+    now = 1_800_000_000.0
+
+    def _failed(self, hours_ago, md5="aaa", fp=None):
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - hours_ago * 3600))
+        return {"sourceMd5": md5, "recipeFingerprint": fp or self.fp, "at": at}
+
+    def test_never_failed(self):
+        self.assertTrue(job.should_retry(None, self.f, self.fp, self.now))
+
+    def test_recent_failure_waits(self):
+        self.assertFalse(job.should_retry(self._failed(2), self.f, self.fp, self.now))
+
+    def test_tried_again_after_a_day(self):
+        self.assertTrue(job.should_retry(self._failed(25), self.f, self.fp, self.now))
+
+    def test_changed_file_is_tried_at_once(self):
+        self.assertTrue(job.should_retry(self._failed(2, md5="bbb"), self.f, self.fp, self.now))
+
+    def test_changed_recipe_is_tried_at_once(self):
+        self.assertTrue(job.should_retry(self._failed(2, fp="other"), self.f, self.fp, self.now))
+
+    def test_old_error_records_without_a_fingerprint_are_tried(self):
+        self.assertTrue(job.should_retry({"sourceMd5": "aaa", "at": "2026-12-04T13:55:35Z"},
+                                         self.f, self.fp, self.now))
+
+    def test_fingerprint_follows_the_recipe(self):
+        changed = json.loads(json.dumps(RECIPE))
+        changed["ffmpegArgs"] = changed["ffmpegArgs"] + ["-x"]
+        self.assertNotEqual(job.recipe_fingerprint(changed), self.fp)
+        notes_only = json.loads(json.dumps(RECIPE))
+        notes_only["notes"] = ["different words"]
+        self.assertEqual(job.recipe_fingerprint(notes_only), self.fp)
+
+
 class Decision(unittest.TestCase):
     def test_choices(self):
         self.assertEqual(job.decide([], ".mp4"), "as-is")
@@ -124,6 +162,10 @@ class ProcessFiles(unittest.TestCase):
         subprocess.run([FFMPEG, "-v", "error", "-y", "-i", str(good), "-c", "copy", "-movflags", "+faststart",
                         str(src / "good.mov")], check=True)
         (src / "broken.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 200)
+        # Full-range ("yuvj420p") phone video: failed its own check before 04/12/2026.
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=720x1198:rate=30",
+                        "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuvj420p", str(src / "fullrange.mp4")],
+                       check=True)
         cls.src = src
 
     @classmethod
@@ -165,6 +207,26 @@ class ProcessFiles(unittest.TestCase):
         bad = self._run("broken.mp4", store)
         self.assertEqual(bad["result"], "error")
         self.assertTrue((out / mc.error_name(bad["driveId"])).is_file())
+
+    def test_full_range_video_comes_out_standard(self):
+        out = self.tmp / "out4"
+        res = self._run("fullrange.mp4", job.LocalStore(str(out)))
+        self.assertEqual(res["result"], "copied", res)
+        self.assertEqual(res["method"], "encode")
+        self.assertEqual((res["width"], res["height"]), (1080, 1920))
+        self.assertEqual(vr.check(out / res["object"], RECIPE), [])
+
+    def test_a_failure_waits_a_day_before_the_next_try(self):
+        out = self.tmp / "out5"
+        store = job.LocalStore(str(out))
+        bad = self._run("broken.mp4", store)
+        self.assertEqual(bad["result"], "error")
+        failed = store.errors()[bad["driveId"]]
+        self.assertEqual(failed["recipeFingerprint"], job.recipe_fingerprint(RECIPE))
+        f = self._file("broken.mp4")
+        again = job.process_file(f, RECIPE, job.LocalSource(str(self.src / "broken.mp4")), store,
+                                 failed=failed)
+        self.assertEqual(again["result"], "failed-recently")
 
     def test_dry_run_stores_nothing(self):
         out = self.tmp / "out3"

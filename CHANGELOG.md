@@ -18,6 +18,18 @@ Rules:
 
 ---
 
+## v0.2.27
+
+- **Phone videos with full-range colour now get a screen copy.** Some phone
+  and camera videos store colour in "full range", which the screen-copy recipe
+  carried through, so the finished copy failed its own check and the screen
+  kept playing the original. They're now converted to standard range. Every
+  other video comes out exactly as before, so no existing copy needs redoing.
+  Uploads in the CMS get the same fix. (Server only, no app update.)
+- **A video that can't be copied isn't retried every hour.** The hourly copy
+  run tries a failed video again after a day, or straight away if the video or
+  the recipe changes.
+
 ## v0.2.26
 
 - **Uploaded videos now come out the same shape as every other video.** Videos

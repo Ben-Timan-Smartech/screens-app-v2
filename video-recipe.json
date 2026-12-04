@@ -8,7 +8,8 @@
     "Interlaced frames are deinterlaced (bwdif); progressive frames pass through untouched.",
     "Non-square pixels are first stretched to square (scale='trunc(iw*sar/2)*2':ih), so an anamorphic source fills the frame instead of coming out squashed with bars (v2 fix).",
     "{W} and {H} are replaced by the target frame. ffmpeg applies the source's rotation flag before the filters, so orientation is decided on the rotated, square-pixel (display) size. A caller may force the orientation (e.g. a splash slot) instead.",
-    "check.maxKbps (12 Mbps) is the file's average bitrate; anything heavier is re-encoded even if it otherwise passes. The encode caps at 8 Mbps with a 1-second (8M) buffer, so even a short, busy clip stays under the check (v3)."
+    "check.maxKbps (12 Mbps) is the file's average bitrate; anything heavier is re-encoded even if it otherwise passes. The encode caps at 8 Mbps with a 1-second (8M) buffer, so even a short, busy clip stays under the check (v3).",
+    "Full-range (JPEG-style 'yuvj420p') phone videos are converted to standard TV range (out_range=tv). Before 04/12/2026 the full range carried through and the copy failed its own check. Every standard-range video comes out bit-for-bit the same as before, so this stays version 3 and existing copies stay valid."
   ],
   "frames": {
     "landscape": [
@@ -26,7 +27,7 @@
     "-map",
     "0:a:0?",
     "-vf",
-    "bwdif=mode=send_frame:deint=interlaced,scale='trunc(iw*sar/2)*2':ih,setsar=1,scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+    "bwdif=mode=send_frame:deint=interlaced,scale='trunc(iw*sar/2)*2':ih,setsar=1,scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=tv,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
     "-fpsmax",
     "30",
     "-c:v",
