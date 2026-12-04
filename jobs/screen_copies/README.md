@@ -134,11 +134,14 @@ The server loads the copy records at start and every 5 minutes. `/media/<driveId
 ```powershell
 gcloud iam service-accounts create screen-copies-scheduler --project $P --display-name "Runs screen-copies"
 gcloud run jobs add-iam-policy-binding screen-copies --project $P --region $R --member="serviceAccount:screen-copies-scheduler@$P.iam.gserviceaccount.com" --role=roles/run.invoker
+gcloud run jobs add-iam-policy-binding screen-copies --project $P --region $R --member="serviceAccount:screen-copies-scheduler@$P.iam.gserviceaccount.com" --role=roles/run.jobsExecutorWithOverrides
 gcloud scheduler jobs create http screen-copies-hourly --project $P --location $R --schedule "17 * * * *" --time-zone "Europe/London" `
   --uri "https://run.googleapis.com/v2/projects/$P/locations/$R/jobs/screen-copies:run" --http-method POST `
   --headers "Content-Type=application/json" --message-body '{"overrides":{"taskCount":2}}' `
   --oauth-service-account-email "screen-copies-scheduler@$P.iam.gserviceaccount.com"
 ```
+
+The second role is needed because the schedule sets `taskCount`: `run.invoker` alone can start the job but not with overrides, and the scheduler gets a 403 (seen 04/12/2026).
 
 Each hourly run lists Drive and the records, skips everything already copied, and copies only what's new or changed. Most hours that takes a minute.
 
