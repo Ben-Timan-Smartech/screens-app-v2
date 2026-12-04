@@ -1,0 +1,86 @@
+{
+  "name": "Smartech Screens video recipe",
+  "version": 1,
+  "notes": [
+    "Every video comes out exactly the screen's frame: 1920x1080, or 1080x1920 when the picture is taller than wide.",
+    "Scaled to fit and padded with black. Never cropped: the older Allwinner boxes stall on the clip after a change of video size, so every clip must be the same size.",
+    "Square pixels, H.264 Main 4.0 yuv420p, at most 30 fps, capped at 8 Mbps, web-optimised (moov first), sound kept as AAC if the source has any.",
+    "Interlaced frames are deinterlaced (bwdif); progressive frames pass through untouched.",
+    "{W} and {H} are replaced by the target frame. ffmpeg applies the source's rotation flag before the filters, so orientation is decided on the rotated (display) size."
+  ],
+  "frames": {
+    "landscape": [
+      1920,
+      1080
+    ],
+    "portrait": [
+      1080,
+      1920
+    ]
+  },
+  "ffmpegArgs": [
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0?",
+    "-vf",
+    "bwdif=mode=send_frame:deint=interlaced,scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+    "-fpsmax",
+    "30",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "medium",
+    "-crf",
+    "21",
+    "-profile:v",
+    "main",
+    "-level:v",
+    "4.0",
+    "-pix_fmt",
+    "yuv420p",
+    "-maxrate",
+    "8M",
+    "-bufsize",
+    "16M",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-ac",
+    "2",
+    "-sn",
+    "-dn",
+    "-map_metadata",
+    "-1",
+    "-movflags",
+    "+faststart"
+  ],
+  "check": {
+    "codec": "h264",
+    "pixFmts": [
+      "yuv420p"
+    ],
+    "profiles": [
+      "Main",
+      "Constrained Baseline",
+      "Baseline",
+      "High"
+    ],
+    "maxLevel": 41,
+    "maxFps": 30.5,
+    "sizes": [
+      [
+        1920,
+        1080
+      ],
+      [
+        1080,
+        1920
+      ]
+    ],
+    "squarePixels": true,
+    "noRotation": true,
+    "webOptimised": true
+  }
+}

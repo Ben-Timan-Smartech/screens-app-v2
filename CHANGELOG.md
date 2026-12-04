@@ -18,6 +18,17 @@ Rules:
 
 ---
 
+## v0.2.26
+
+- **Uploaded videos now come out the same shape as every other video.** Videos
+  and splashes uploaded in the CMS are made exactly 1920x1080 (or 1080x1920 for
+  a portrait picture): scaled to fit and padded with black, never cropped.
+  The older Allwinner boxes stall on the video after a change of size, so a
+  square or 720p upload next to a full-size clip could freeze a screen for
+  minutes each loop. They use the same settings as the Brand Asset Manager,
+  through its shared cloud compressor once that's switched on. An upload that
+  already fits is kept exactly as it was. Server-only; no app update.
+
 ## v0.2.25
 
 - **Sync groups no longer switch themselves off.** Every server restart used to

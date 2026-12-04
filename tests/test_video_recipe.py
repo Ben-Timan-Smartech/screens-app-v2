@@ -1,0 +1,411 @@
+"""Checks for the shared screen video recipe (video_recipe.py).
+
+Run from the repo root:  python -m unittest discover -s tests -v
+The ffmpeg-backed checks are skipped when ffmpeg/ffprobe aren't installed.
+"""
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import video_recipe as vr  # noqa: E402
+
+RECIPE = vr.load_vendored()
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+
+
+def facts(**over):
+    """A 1920x1080 H.264 clip that passes, with fields overridden."""
+    f = {"codec": "h264", "profile": "Main", "level": 40, "pixFmt": "yuv420p",
+         "width": 1920, "height": 1080, "displayWidth": 1920, "displayHeight": 1080,
+         "sar": "1:1", "fps": 25.0, "rotation": 0, "duration": 10.0}
+    f.update(over)
+    if "width" in over or "height" in over or "rotation" in over:
+        turned = abs(f["rotation"]) % 180 == 90
+        f["displayWidth"], f["displayHeight"] = (f["height"], f["width"]) if turned else (f["width"], f["height"])
+    return f
+
+
+def mp4_boxes(path, kinds):
+    """A file made of empty top-level boxes, for the moov-order check."""
+    with open(path, "wb") as fh:
+        for k in kinds:
+            fh.write(struct.pack(">I4s", 8, k.encode("latin-1")))
+
+
+class RecipeFile(unittest.TestCase):
+    def test_vendored_recipe_is_usable(self):
+        self.assertTrue(vr.valid_recipe(RECIPE))
+        self.assertEqual(RECIPE["frames"]["landscape"], [1920, 1080])
+        self.assertEqual(RECIPE["frames"]["portrait"], [1080, 1920])
+
+    def test_rejects_broken_recipes(self):
+        self.assertFalse(vr.valid_recipe({}))
+        bad = json.loads(json.dumps(RECIPE))
+        bad["frames"]["portrait"] = [1080]
+        self.assertFalse(vr.valid_recipe(bad))
+        bad = json.loads(json.dumps(RECIPE))
+        bad["ffmpegArgs"] = []
+        self.assertFalse(vr.valid_recipe(bad))
+
+
+class BuildArgs(unittest.TestCase):
+    def test_fills_in_the_frame_and_keeps_order(self):
+        args = vr.build_args("in.mov", "out.mp4", RECIPE, (1080, 1920))
+        self.assertEqual(args[:6], ["-hide_banner", "-loglevel", "error", "-y", "-i", "in.mov"])
+        self.assertEqual(args[-1], "out.mp4")
+        middle = args[6:-1]
+        self.assertEqual(len(middle), len(RECIPE["ffmpegArgs"]))
+        vf = middle[middle.index("-vf") + 1]
+        self.assertIn("scale=1080:1920:", vf)
+        self.assertIn("pad=1080:1920:", vf)
+        self.assertNotIn("{W}", " ".join(args))
+        self.assertNotIn("{H}", " ".join(args))
+
+    def test_run_options_go_round_the_recipe(self):
+        args = vr.build_args("a", "b", RECIPE, (1920, 1080),
+                             input_opts=["-threads", "2"], output_opts=["-progress", "pipe:1"])
+        self.assertEqual(args[args.index("-i") - 2:args.index("-i")], ["-threads", "2"])
+        self.assertEqual(args[-3:], ["-progress", "pipe:1", "b"])
+
+
+class FrameFor(unittest.TestCase):
+    def test_landscape_and_portrait(self):
+        self.assertEqual(vr.frame_for(facts(), RECIPE), (1920, 1080))
+        self.assertEqual(vr.frame_for(facts(width=1080, height=1350), RECIPE), (1080, 1920))
+
+    def test_square_goes_landscape(self):
+        self.assertEqual(vr.frame_for(facts(width=1080, height=1080), RECIPE), (1920, 1080))
+
+    def test_rotation_flag_turns_it(self):
+        # A phone video stored 1920x1080 with a 90 degree flag is shown upright.
+        self.assertEqual(vr.frame_for(facts(width=1920, height=1080, rotation=-90), RECIPE), (1080, 1920))
+
+    def test_non_square_pixels_count(self):
+        # 1440x1080 stored with 4:3 pixels is a 16:9 picture.
+        self.assertEqual(vr.frame_for(facts(width=1440, height=1080, sar="4:3"), RECIPE), (1920, 1080))
+        # 1080x1200 with 2:1 pixels shows as 2160x1200: wider than tall.
+        self.assertEqual(vr.frame_for(facts(width=1080, height=1200, sar="2:1"), RECIPE), (1920, 1080))
+        # Rotated as well: the pixel shape applies to the stored width.
+        self.assertEqual(vr.frame_for(facts(width=1200, height=1080, sar="2:1", rotation=90), RECIPE),
+                         (1080, 1920))
+
+
+class Check(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.good = self.dir / "good.mp4"
+        mp4_boxes(self.good, ["ftyp", "moov", "mdat"])
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_a_good_file_passes(self):
+        self.assertEqual(vr.problems_for(facts(), self.good, RECIPE), [])
+        self.assertEqual(vr.problems_for(facts(width=1080, height=1920), self.good, RECIPE), [])
+
+    def test_each_problem_is_named(self):
+        cases = {
+            "size 1920x1078": facts(height=1078),
+            "size 1080x1080": facts(width=1080, height=1080),
+            "codec hevc": facts(codec="hevc"),
+            "pixel format yuv422p": facts(pixFmt="yuv422p"),
+            "profile High 4:2:2": facts(profile="High 4:2:2"),
+            "level 5.1": facts(level=51),
+            "60 fps": facts(fps=60.0),
+            "non-square pixels 4:3": facts(sar="4:3"),
+            "rotation flag 90": facts(width=1080, height=1920, rotation=90),
+        }
+        for expected, f in cases.items():
+            with self.subTest(expected):
+                self.assertIn(expected, vr.problems_for(f, self.good, RECIPE))
+
+    def test_moov_after_mdat_is_not_web_optimised(self):
+        late = self.dir / "late.mp4"
+        mp4_boxes(late, ["ftyp", "mdat", "moov"])
+        self.assertEqual(vr.problems_for(facts(), late, RECIPE), ["not web-optimised"])
+
+    def test_unreadable(self):
+        self.assertEqual(vr.problems_for(None, self.good, RECIPE), ["unreadable"])
+
+
+class FakeCloud:
+    def __init__(self, recipe=None, recipe_error=None, encode_result=None, encode_error=None):
+        self._recipe, self._recipe_error = recipe, recipe_error
+        self._result, self._encode_error = encode_result, encode_error
+        self.recipe_calls = 0
+        self.encode_calls = 0
+        self.host = "compressor.test"
+
+    def recipe(self):
+        self.recipe_calls += 1
+        if self._recipe_error:
+            raise self._recipe_error
+        return self._recipe
+
+    def encode_bytes(self, data, ext, on_stage=None):
+        self.encode_calls += 1
+        if self._encode_error:
+            raise self._encode_error
+        return self._result
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class RecipeSourceOrder(unittest.TestCase):
+    def test_cloud_recipe_is_used_and_cached(self):
+        cloud_recipe = json.loads(json.dumps(RECIPE))
+        cloud_recipe["version"] = 99
+        cloud, clock = FakeCloud(recipe=cloud_recipe), Clock()
+        src = vr.RecipeSource(cloud=cloud, ttl=3600, clock=clock)
+        self.assertEqual(src.get(), (cloud_recipe, "cloud"))
+        clock.t += 60
+        self.assertEqual(src.get()[1], "cloud")
+        self.assertEqual(cloud.recipe_calls, 1)
+        clock.t += 3600
+        src.get()
+        self.assertEqual(cloud.recipe_calls, 2)
+
+    def test_falls_back_to_the_vendored_copy(self):
+        cloud, clock = FakeCloud(recipe_error=OSError("down")), Clock()
+        src = vr.RecipeSource(cloud=cloud, retry_after=300, clock=clock)
+        with mock.patch("sys.stderr"):
+            self.assertEqual(src.get(), (RECIPE, "vendored"))
+            clock.t += 10
+            src.get()
+            self.assertEqual(cloud.recipe_calls, 1)  # not asked again straight away
+            clock.t += 300
+            src.get()
+            self.assertEqual(cloud.recipe_calls, 2)
+
+    def test_a_broken_cloud_recipe_is_not_used(self):
+        cloud = FakeCloud(recipe={"version": 2})
+        with mock.patch("sys.stderr"):
+            self.assertEqual(vr.RecipeSource(cloud=cloud).get(), (RECIPE, "vendored"))
+
+    def test_no_cloud_means_vendored(self):
+        self.assertEqual(vr.RecipeSource().get(), (RECIPE, "vendored"))
+
+
+class CompressOrder(unittest.TestCase):
+    """Which path compress_for_fleet takes, with probe/check/ffmpeg faked."""
+
+    def run_it(self, *, source_problems, cloud=None, local_ok=True, local_result_problems=(),
+               cloud_result_problems=(), ffmpeg="ffmpeg", ffprobe="ffprobe"):
+        calls = {"ffmpeg": 0}
+        checks = []
+
+        def fake_problems_for(f, path, recipe):
+            return list(source_problems)
+
+        def fake_check(path, recipe, ffprobe_bin="ffprobe"):
+            checks.append(Path(path).name)
+            if Path(path).name == "cloud.mp4":
+                return list(cloud_result_problems)
+            return list(local_result_problems)
+
+        def fake_run(cmd, timeout, duration, progress):
+            calls["ffmpeg"] += 1
+            Path(cmd[-1]).write_bytes(b"LOCAL")
+            return (True, "") if local_ok else (False, "ffmpeg failed (1): boom")
+
+        logs = []
+        with mock.patch.object(vr, "probe", return_value=facts(width=1080, height=1080)), \
+             mock.patch.object(vr, "problems_for", side_effect=fake_problems_for), \
+             mock.patch.object(vr, "check", side_effect=fake_check), \
+             mock.patch.object(vr, "_run_ffmpeg", side_effect=fake_run):
+            out = vr.compress_for_fleet(b"ORIGINAL", "mov", recipes=vr.RecipeSource(), cloud=cloud,
+                                        ffmpeg=ffmpeg, ffprobe=ffprobe, log=logs.append)
+        return out, calls, logs
+
+    def test_a_file_that_passes_is_kept_untouched(self):
+        cloud = FakeCloud(encode_result=(b"CLOUD", {}))
+        (data, ext, info), calls, _ = self.run_it(source_problems=[], cloud=cloud)
+        self.assertEqual((data, ext), (b"ORIGINAL", "mov"))
+        self.assertFalse(info["compressed"])
+        self.assertEqual(info["compressNote"], "already fits the screens")
+        self.assertEqual((cloud.encode_calls, calls["ffmpeg"]), (0, 0))
+
+    def test_only_not_web_optimised_is_repacked(self):
+        (data, ext, info), calls, _ = self.run_it(source_problems=["not web-optimised"])
+        self.assertEqual((data, ext, info["compressedBy"]), (b"LOCAL", "mp4", "repack"))
+        self.assertEqual(calls["ffmpeg"], 1)
+
+    def test_cloud_first(self):
+        cloud = FakeCloud(encode_result=(b"CLOUD", {"width": 1920, "height": 1080, "recipeVersion": 1}))
+        (data, ext, info), calls, logs = self.run_it(source_problems=["size 1080x1080"], cloud=cloud)
+        self.assertEqual((data, ext), (b"CLOUD", "mp4"))
+        self.assertEqual(info["compressedBy"], "cloud")
+        self.assertEqual(calls["ffmpeg"], 0)
+        self.assertFalse(any("://" in m for m in logs))
+
+    def test_cloud_failure_falls_back_to_local(self):
+        err = vr.CloudError("signed link https://storage.example/obj?X-Goog-Signature=abc expired")
+        cloud = FakeCloud(encode_error=err)
+        (data, ext, info), calls, logs = self.run_it(source_problems=["size 1080x1080"], cloud=cloud)
+        self.assertEqual((data, info["compressedBy"]), (b"LOCAL", "server"))
+        self.assertEqual(calls["ffmpeg"], 1)
+        self.assertTrue(any("compressor.test" in m for m in logs))
+        self.assertFalse(any("://" in m or "Signature" in m for m in logs), logs)
+
+    def test_cloud_result_that_fails_our_check_falls_back_to_local(self):
+        cloud = FakeCloud(encode_result=(b"CLOUD", {}))
+        (data, _, info), calls, _ = self.run_it(source_problems=["size 1080x1080"], cloud=cloud,
+                                                cloud_result_problems=["size 1080x1080"])
+        self.assertEqual((data, info["compressedBy"]), (b"LOCAL", "server"))
+
+    def test_local_result_that_fails_the_check_keeps_the_original(self):
+        (data, ext, info), _, _ = self.run_it(source_problems=["size 1080x1080"],
+                                              local_result_problems=["size 1080x1078"])
+        self.assertEqual((data, ext), (b"ORIGINAL", "mov"))
+        self.assertFalse(info["compressed"])
+        self.assertIn("didn't meet the screen recipe", info["compressNote"])
+
+    def test_local_ffmpeg_failure_keeps_the_original(self):
+        (data, _, info), _, _ = self.run_it(source_problems=["codec hevc"], local_ok=False)
+        self.assertEqual(data, b"ORIGINAL")
+        self.assertEqual(info["compressNote"], "compression failed, kept the original")
+
+    def test_no_cloud_and_no_ffmpeg(self):
+        data, ext, info = vr.compress_for_fleet(b"X", "mp4", recipes=vr.RecipeSource())
+        self.assertEqual((data, info["compressNote"]), (b"X", "ffmpeg isn't installed on the server"))
+
+    def test_cloud_failure_with_no_local_ffmpeg_keeps_the_original(self):
+        cloud = FakeCloud(encode_error=OSError("down"))
+        data, _, info = vr.compress_for_fleet(b"X", "mp4", recipes=vr.RecipeSource(), cloud=cloud,
+                                              log=lambda m: None)
+        self.assertEqual((data, info["compressNote"]), (b"X", "the cloud compressor failed, kept the original"))
+
+
+class CloudClient(unittest.TestCase):
+    """CloudCompressor against a fake urlopen: the key goes to the API calls
+    only, never to the signed links."""
+
+    def test_round_trip(self):
+        seen = []
+
+        class Resp:
+            def __init__(self, body):
+                self._b = body
+
+            def read(self):
+                return self._b
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout=0):
+            seen.append((req.get_method(), req.full_url, req.get_header("X-api-key")))
+            if req.full_url.endswith("/upload-url"):
+                return Resp(json.dumps({"uploadUrl": "https://up.example/signed", "objectName": "o/1"}).encode())
+            if req.full_url == "https://up.example/signed":
+                return Resp(b"")
+            if req.full_url.endswith("/encode"):
+                self.assertEqual(json.loads(req.data), {"objectName": "o/1"})
+                return Resp(json.dumps({"downloadUrl": "https://down.example/signed", "bytes": 3,
+                                        "width": 1920, "height": 1080, "recipeVersion": 1,
+                                        "problems": []}).encode())
+            if req.full_url == "https://down.example/signed":
+                return Resp(b"OUT")
+            raise AssertionError(req.full_url)
+
+        c = vr.CloudCompressor("https://compressor.example/", "KEY", urlopen=urlopen)
+        out, meta = c.encode_bytes(b"IN", "mov")
+        self.assertEqual(out, b"OUT")
+        self.assertEqual(meta["width"], 1920)
+        self.assertEqual([s[0] for s in seen], ["POST", "PUT", "POST", "GET"])
+        self.assertEqual(seen[0][2], "KEY")
+        self.assertIsNone(seen[1][2])
+        self.assertEqual(seen[2][2], "KEY")
+        self.assertIsNone(seen[3][2])
+        self.assertEqual(c.host, "compressor.example")
+
+    def test_cut_off_download_is_an_error(self):
+        class Resp:
+            def __init__(self, b):
+                self.b = b
+
+            def read(self):
+                return self.b
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout=0):
+            if req.full_url.endswith("/upload-url"):
+                return Resp(json.dumps({"uploadUrl": "https://u/s", "objectName": "o"}).encode())
+            if req.full_url.endswith("/encode"):
+                return Resp(json.dumps({"downloadUrl": "https://d/s", "bytes": 10}).encode())
+            return Resp(b"abc")
+
+        with self.assertRaises(vr.CloudError):
+            vr.CloudCompressor("https://c", "K", urlopen=urlopen).encode_bytes(b"x", "mp4")
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg/ffprobe not installed")
+class RealFfmpeg(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self, name, size, extra=()):
+        p = self.dir / name
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30",
+                        "-t", "2", *extra, "-c:v", "libx264", "-pix_fmt", "yuv420p", str(p)], check=True)
+        return p.read_bytes()
+
+    def compress(self, data, ext="mp4"):
+        return vr.compress_for_fleet(data, ext, recipes=vr.RecipeSource(), ffmpeg=FFMPEG,
+                                     ffprobe=FFPROBE, log=lambda m: None)
+
+    def test_square_comes_out_padded_to_1920x1080(self):
+        out, ext, info = self.compress(self.make("sq.mp4", "1080x1080"))
+        self.assertEqual((ext, info["compressedBy"], info["width"], info["height"]),
+                         ("mp4", "server", 1920, 1080))
+        got = self.dir / "got.mp4"
+        got.write_bytes(out)
+        self.assertEqual(vr.check(got, RECIPE, FFPROBE), [])
+
+    def test_portrait_comes_out_1080x1920(self):
+        out, _, info = self.compress(self.make("p.mp4", "1080x1350"))
+        self.assertEqual((info["width"], info["height"]), (1080, 1920))
+
+    def test_late_moov_is_only_repacked(self):
+        data = self.make("late.mp4", "1920x1080")  # ffmpeg's default puts moov last
+        out, ext, info = self.compress(data)
+        self.assertEqual(info.get("compressedBy"), "repack")
+        got = self.dir / "got.mp4"
+        got.write_bytes(out)
+        self.assertEqual(vr.check(got, RECIPE, FFPROBE), [])
+
+    def test_a_passing_file_is_returned_unchanged(self):
+        data = self.make("ok.mp4", "1920x1080", extra=("-movflags", "+faststart"))
+        out, ext, info = self.compress(data)
+        self.assertIs(out, data)
+        self.assertEqual(info["compressNote"], "already fits the screens")
+
+
+if __name__ == "__main__":
+    unittest.main()

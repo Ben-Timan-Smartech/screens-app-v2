@@ -47,6 +47,7 @@ except ImportError:
 # to authenticate first request.
 import db          # noqa: E402  (after drive_client import-guard above)
 import auth        # noqa: E402
+import video_recipe  # noqa: E402  (the shared screen video recipe; stdlib only)
 
 PROJECT = Path(__file__).resolve().parent
 APP_DIR = PROJECT / "app"
@@ -702,23 +703,61 @@ def _fmt_duration(sec: int) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
-# v0.2.20: compress splash uploads before they reach the fleet. Legacy retail
-# boxes can't hardware-decode 4K H.264 and freeze on it (the tm:rw landscape
-# splash did exactly that in Times Square, 2026-07-17), and splashes are the
-# fallback loop on every screen during an event, so a heavy one hurts the
-# whole store. Anything bigger than 1080p, faster than 30 fps, or not H.264
-# yuv420p is re-encoded; anything already fine is re-encoded only if that
-# makes it meaningfully smaller. ffmpeg runs as a niced subprocess on a /tmp
-# scratch copy (never on the gcsfuse mount: faststart seeks back over the
-# file). Any failure keeps the original upload, so compression can never
-# make an upload fail.
+# Uploaded videos and splashes go through the shared screen video recipe before
+# they reach the fleet (video_recipe.py; the same recipe the Brand Asset
+# Manager's cloud compressor and desktop app use, so a video comes out the same
+# wherever it's made). v0.2.20 started this for splashes: legacy retail boxes
+# can't hardware-decode 4K H.264 and froze on it (the tm:rw landscape splash in
+# Times Square, 2026-07-17), and splashes are every screen's fallback loop
+# during an event. The recipe adds the later lesson: the older Allwinner boxes
+# stall on the clip that follows a change of video size (Selfridges H8,
+# 2026-12-03), so every video comes out exactly 1920x1080 (or 1080x1920 for a
+# picture taller than wide), scaled to fit and padded with black. It never
+# crops: cutting black bars off is what made the odd sizes in the first place.
+#
+# Order: an upload that already passes the recipe check is kept untouched; one
+# that is only "not web-optimised" is repacked losslessly; anything else is
+# encoded by the shared cloud compressor when SCREENS_VIDEO_COMPRESSOR_URL and
+# SCREENS_VIDEO_COMPRESSOR_KEY are set, else (or if that fails) by this
+# server's ffmpeg with the same recipe (fetched from the compressor's
+# GET /recipe, or the vendored video-recipe.json). Every result is checked
+# against the recipe and one that fails is not used. ffmpeg runs niced on a
+# /tmp scratch copy (never on the gcsfuse mount: faststart seeks back over the
+# file). Any failure keeps the original upload, so compression can never make
+# an upload fail.
 _FFMPEG = shutil.which("ffmpeg")
 _FFPROBE = shutil.which("ffprobe")
 _COMPRESS_MAX_INPUT_BYTES = 500 * 1024 * 1024
 _COMPRESS_TIMEOUT_SEC = 240
 # One encode at a time. The Events page uploads both orientations at once, and
 # two 4K decodes side by side on the one instance is the memory spike to avoid.
+# The cloud path holds it too, so uploads still finish in the order they came.
 _COMPRESS_LOCK = threading.Lock()
+
+
+def _video_cloud_from_env() -> "video_recipe.CloudCompressor | None":
+    """The shared cloud compressor, when both env vars are set. https only
+    (plain http just for localhost), because every call carries the key."""
+    url = os.environ.get("SCREENS_VIDEO_COMPRESSOR_URL", "").strip()
+    key = os.environ.get("SCREENS_VIDEO_COMPRESSOR_KEY", "").strip()
+    if not (url and key):
+        return None
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" and not (
+        parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1")
+    ):
+        print("[compress] SCREENS_VIDEO_COMPRESSOR_URL must be https; "
+              "not using the cloud compressor", file=sys.stderr)
+        return None
+    return video_recipe.CloudCompressor(url, key)
+
+
+_VIDEO_CLOUD = _video_cloud_from_env()
+_VIDEO_RECIPES = video_recipe.RecipeSource(cloud=_VIDEO_CLOUD)
+print(f"[compress] video uploads: "
+      f"{'cloud compressor ' + _VIDEO_CLOUD.host + ' first, then ' if _VIDEO_CLOUD else ''}"
+      f"{'this server' + chr(39) + 's ffmpeg' if (_FFMPEG and _FFPROBE) else 'no local ffmpeg'}, "
+      f"shared recipe", file=sys.stderr)
 
 
 def _probe_video(path: Path) -> dict | None:
@@ -764,116 +803,22 @@ def _probe_video(path: Path) -> dict | None:
 
 def _compress_video_for_fleet(data: bytes, ext: str, on_progress=None) -> tuple[bytes, str, dict]:
     """Returns (bytes, ext, info). `info` always carries `compressed` (bool)
-    plus whatever ffprobe learned (width/height/durationSec) and, when
-    compression was skipped or failed, a plain-words `compressNote`.
-    `on_progress(fraction)` is called as the encode runs (fraction may
-    overshoot 1 slightly when the probed duration is short)."""
+    plus whatever ffprobe learned (width/height/durationSec), `recipeVersion`,
+    `compressedBy` when a new file is used and, when the original is kept, a
+    plain-words `compressNote`. `on_progress(fraction)` is called as the
+    encode runs (coarse stages on the cloud path; may overshoot 1 slightly
+    when the probed duration is short)."""
     with _COMPRESS_LOCK:
         return _compress_video_for_fleet_locked(data, ext, on_progress)
 
 
 def _compress_video_for_fleet_locked(data: bytes, ext: str, on_progress=None) -> tuple[bytes, str, dict]:
-    info: dict = {"compressed": False, "originalMb": round(len(data) / 1_000_000.0, 1)}
-    if not (_FFMPEG and _FFPROBE):
-        info["compressNote"] = "ffmpeg isn't installed on the server"
-        return data, ext, info
-    if len(data) > _COMPRESS_MAX_INPUT_BYTES:
-        info["compressNote"] = "file too large to compress on upload"
-        return data, ext, info
-    import subprocess
-    import tempfile
-    work = Path(tempfile.mkdtemp(prefix="compress-"))
-    try:
-        src = work / f"in.{ext}"
-        src.write_bytes(data)
-        probe = _probe_video(src)
-        if probe is None:
-            info["compressNote"] = "couldn't read the video"
-            return data, ext, info
-        w, h = probe["width"], probe["height"]
-        info.update({"width": w, "height": h, "durationSec": round(probe["duration"], 1)})
-        portrait = h > w
-        box_w, box_h = (1080, 1920) if portrait else (1920, 1080)
-        needs_fix = (
-            w > box_w or h > box_h
-            or probe["fps"] > 30.5
-            or probe["codec"] != "h264"
-            or probe["pixFmt"] != "yuv420p"
-        )
-        out = work / "out.mp4"
-        cmd = [
-            # Decoder threads capped too: left alone, ffmpeg starts one frame
-            # thread per host core it can see, each holding 4K frames.
-            _FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-            "-threads", "2", "-i", str(src), "-filter_threads", "1",
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-vf", (f"scale='min(iw,{box_w})':'min(ih,{box_h})'"
-                    ":force_original_aspect_ratio=decrease:force_divisible_by=2"),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-profile:v", "high", "-level:v", "4.1", "-pix_fmt", "yuv420p",
-            "-maxrate", "8M", "-bufsize", "16M",
-            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
-            "-movflags", "+faststart", "-threads", "2",
-        ]
-        if probe["fps"] > 30.5:
-            cmd += ["-r", "30"]
-        # Progress as key=value lines on stdout, so the Events page can show
-        # a real bar (out_time_us against the probed duration).
-        cmd += ["-progress", "pipe:1", "-nostats"]
-        cmd.append(str(out))
-        # Lower priority than the request threads so heartbeats and /api/state
-        # stay responsive while it encodes. `nice` the binary, not preexec_fn,
-        # which isn't safe to use from a threaded server.
-        nice = shutil.which("nice") if os.name == "posix" else None
-        if nice:
-            cmd = [nice, "-n", "10"] + cmd
-        t0 = time.time()
-        if on_progress:
-            on_progress(0.0)
-        dur_us = max(1.0, float(probe["duration"] or 0) * 1_000_000)
-        err_path = work / "ffmpeg.log"
-        killed = threading.Event()
-        with open(err_path, "wb") as err_fh:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_fh)
-            def _kill() -> None:
-                killed.set()
-                proc.kill()
-            timer = threading.Timer(_COMPRESS_TIMEOUT_SEC, _kill)
-            timer.daemon = True
-            timer.start()
-            try:
-                for line in proc.stdout:
-                    key, _, val = line.decode("ascii", "replace").strip().partition("=")
-                    if key == "out_time_us" and on_progress and val.isdigit():
-                        on_progress(int(val) / dur_us)
-                proc.wait()
-            finally:
-                timer.cancel()
-        if killed.is_set():
-            print(f"[compress] ffmpeg timed out after {_COMPRESS_TIMEOUT_SEC}s; keeping original", file=sys.stderr)
-            info["compressNote"] = "compression took too long, kept the original"
-            return data, ext, info
-        if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
-            err = err_path.read_text("utf-8", "replace").strip().splitlines()[-1:] or [""]
-            print(f"[compress] ffmpeg failed ({proc.returncode}): {err[0][:200]}; keeping original", file=sys.stderr)
-            info["compressNote"] = "compression failed, kept the original"
-            return data, ext, info
-        new = out.read_bytes()
-        if not needs_fix and len(new) >= len(data) * 0.9:
-            info["compressNote"] = "already well compressed"
-            return data, ext, info
-        after = _probe_video(out) or {}
-        info.update({
-            "compressed": True,
-            "width":      after.get("width") or w,
-            "height":     after.get("height") or h,
-            "finalMb":    round(len(new) / 1_000_000.0, 1),
-        })
-        print(f"[compress] {w}x{h} {info['originalMb']} MB -> {info['width']}x{info['height']} "
-              f"{info['finalMb']} MB in {time.time() - t0:.0f}s", file=sys.stderr)
-        return new, "mp4", info
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    return video_recipe.compress_for_fleet(
+        data, ext,
+        recipes=_VIDEO_RECIPES, cloud=_VIDEO_CLOUD,
+        ffmpeg=_FFMPEG, ffprobe=_FFPROBE, on_progress=on_progress,
+        timeout_sec=_COMPRESS_TIMEOUT_SEC, max_input_bytes=_COMPRESS_MAX_INPUT_BYTES,
+    )
 
 
 # v0.2.20: stills can be uploaded too (an event splash can be a poster). They
