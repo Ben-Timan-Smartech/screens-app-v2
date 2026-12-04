@@ -52,6 +52,15 @@ Rules:
   install page, the phone setup page and the "update available" message now
   show the short address. The short s. address only serves the install page
   and APK downloads; anything else typed there goes to the main CMS address.
+- **Update a new screen before setting it up.** On a fresh install, the setup
+  screen shows the app version and, when a newer one is out, an "Update
+  available" card with a **Download latest update** button. It downloads and
+  installs the newest player the same way the Update button in device admin
+  does, so it isn't held back by the automatic-update limit. It works with a
+  remote as well as touch. When nothing newer is out it just says "Up to
+  date". It also names the short install address the server gives
+  (s.smartechworld.com/d), remembering it for when the server can't be
+  reached, in case the download can't start.
 
 ## v0.2.25
 

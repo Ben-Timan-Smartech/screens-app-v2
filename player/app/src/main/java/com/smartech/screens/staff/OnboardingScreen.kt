@@ -36,6 +36,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import com.smartech.screens.BuildConfig
 import com.smartech.screens.data.LocationTaxonomy
 import com.smartech.screens.data.PlayerRepository
+import com.smartech.screens.update.Updater
 import com.smartech.screens.util.LogBuffer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -131,6 +133,38 @@ fun OnboardingScreen(
         }
     }
 
+    // Fresh installs are often an older APK than the one published. Ask
+    // which version is out (the same question the Update button asks, so
+    // the automatic-update cap never hides it) and offer it here, before
+    // the screen is set up. Re-keyed on the server URL; every 30 minutes
+    // after that, since setup can sit for a while on slow Wi-Fi.
+    val updater = repository.updater
+    var latest by remember { mutableStateOf<Updater.LatestInfo?>(null) }
+    var latestChecked by remember { mutableStateOf(false) }
+    // The install address the server last gave (kept across restarts).
+    var serverAddress by remember { mutableStateOf(updater?.lastDownloadAddress()) }
+    LaunchedEffect(serverUrl, updater) {
+        if (updater == null) return@LaunchedEffect
+        // The check says which screen is asking; make sure it has its id.
+        runCatching { store.ensureDeviceId() }
+        while (true) {
+            latest = runCatching { updater.peekLatest() }.getOrNull()
+            latestChecked = true
+            serverAddress = updater.lastDownloadAddress() ?: serverAddress
+            // Not reached yet (no Wi-Fi, server down): try again in 2 minutes.
+            delay(if (latest == null) 120_000L else 30 * 60_000L)
+        }
+    }
+    val idleUpdater = remember { kotlinx.coroutines.flow.MutableStateFlow<Updater.State>(Updater.State.Idle) }
+    val updaterState by (updater?.state ?: idleUpdater).collectAsState()
+    val updateBusy = updaterState is Updater.State.Checking ||
+        updaterState is Updater.State.Downloading || updaterState is Updater.State.Installing
+    // The short address people type on a tablet for the install page: the
+    // one the server last gave (e.g. s.smartechworld.com/d), else the
+    // configured server's host + /d.
+    val downloadAddress = serverAddress ?: ((serverUrl?.takeIf { it.isNotBlank() } ?: BuildConfig.API_BASE.removeSuffix("/api"))
+        .substringAfter("://").substringBefore("/") + "/d")
+
     val ready =
         !region.isNullOrBlank() && !city.isNullOrBlank() &&
             !storeId.isNullOrBlank() &&
@@ -202,6 +236,22 @@ fun OnboardingScreen(
                 ),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
+            item {
+                AppUpdateCard(
+                    latest = latest,
+                    checked = latestChecked,
+                    busy = updateBusy,
+                    downloadAddress = downloadAddress,
+                    compact = compact,
+                    onDownload = {
+                        if (updater != null && !updateBusy) {
+                            LogBuffer.i("Onboarding", "Update started from the setup screen (to v${latest?.versionName})")
+                            scope.launch { updater.checkAndUpdate(surfaceFailures = true) }
+                        }
+                    },
+                )
+            }
+
             item {
                 PhoneSetupCard(setup = phoneSetup, compact = compact)
             }
@@ -361,6 +411,80 @@ fun OnboardingScreen(
         }
         },
     )
+}
+
+/**
+ * App version on a fresh install, and a "Download latest update" button when
+ * a newer player is published. The button runs the same download-and-install
+ * as the Update button in device admin (the installer overlay shows progress
+ * and Android's install prompt; the auto-confirm service taps it if it's on).
+ * Reachable with a remote: the button takes focus and shows a ring when it
+ * has it. When nothing newer is out it's one quiet line.
+ */
+@Composable
+private fun AppUpdateCard(
+    latest: Updater.LatestInfo?,
+    checked: Boolean,
+    busy: Boolean,
+    downloadAddress: String,
+    compact: Boolean,
+    onDownload: () -> Unit,
+) {
+    val installed = BuildConfig.VERSION_NAME + if (BuildConfig.FLAVOR == "legacy") " (legacy)" else ""
+    if (latest?.isNewer != true) {
+        val status = when {
+            latest != null -> "Up to date"
+            checked -> "Couldn't check for updates. To install the latest app, open $downloadAddress in this screen's browser."
+            else -> "Checking for updates…"
+        }
+        Text("App $installed · $status", color = Muted, fontSize = 13.sp)
+        return
+    }
+    var focused by remember { mutableStateOf(false) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White)
+            .border(1.dp, BoneLine, RoundedCornerShape(12.dp))
+            .padding(if (compact) 16.dp else 24.dp),
+    ) {
+        Text("Update available", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "This screen has app $installed. Version ${latest.versionName} is out. " +
+                "Update first, then set the screen up.",
+            color = Muted, fontSize = 14.sp,
+        )
+        Spacer(Modifier.height(16.dp))
+        Box(
+            Modifier
+                .height(48.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (busy) BoneSoft else Ink)
+                .border(
+                    width = if (focused) 3.dp else 0.dp,
+                    color = if (focused) Color(0xFFE8A33D) else Color.Transparent,
+                    shape = RoundedCornerShape(6.dp),
+                )
+                .onFocusChanged { focused = it.isFocused }
+                .clickable(enabled = !busy, onClick = onDownload)
+                .padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                if (busy) "Updating…" else "Download latest update",
+                color = if (busy) Color(0xFFB5B0A2) else Bone,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "Or open $downloadAddress in this screen's browser.",
+            color = Muted, fontSize = 13.sp,
+        )
+    }
 }
 
 /**

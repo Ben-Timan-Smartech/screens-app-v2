@@ -131,6 +131,9 @@ class Updater(
         val heldBack: Boolean = false,
         val heldBackReason: String? = null,
         val latestVersionName: String? = null,
+        // v0.2.26: the short install address to print, e.g.
+        // "s.smartechworld.com/d". Kept for when the server can't be reached.
+        val downloadAddress: String? = null,
     )
 
     /** Launch + periodic check on a tighter cadence than the original
@@ -318,6 +321,48 @@ class Updater(
         }
     }
 
+    /** The newest release, as the first-run setup screen shows it. */
+    data class LatestInfo(
+        val versionName: String,
+        val versionCode: Int,
+        /** True when the release has an APK for this build's flavour. */
+        val installable: Boolean,
+    ) {
+        val isNewer: Boolean get() = installable && versionCode > BuildConfig.VERSION_CODE
+    }
+
+    /**
+     * What the newest release is, for the first-run setup screen's "Download
+     * latest update" button. Asks the server exactly as a press of the Update
+     * button does (trigger=manual, so the automatic-update cap never hides a
+     * newer version) but downloads nothing and leaves [state] alone. The
+     * endpoint is public, so a screen with no device secret yet can ask.
+     * Null when there's no server URL, no device id yet, or it couldn't be
+     * reached. It never asks without a device id: an anonymous check counts
+     * towards the server's "pressed Check for updates twice" detection for
+     * pre-0.2.22 players on the same network.
+     */
+    suspend fun peekLatest(): LatestInfo? {
+        val base = backendBaseUrlProvider()?.takeIf { it.isNotBlank() } ?: return null
+        if (runCatching { deviceIdProvider() }.getOrNull().isNullOrBlank()) return null
+        val latest = fetchLatest(base.trimEnd('/'), manual = true) ?: return null
+        if (latest.heldBack || latest.versionCode <= 0) return null
+        val isLegacy = BuildConfig.FLAVOR == "legacy"
+        val installable = if (isLegacy) !latest.legacyUrl.isNullOrBlank() else !latest.modernUrl.isNullOrBlank()
+        return LatestInfo(
+            versionName = latest.versionName ?: latest.tagName?.removePrefix("v") ?: "?",
+            versionCode = latest.versionCode,
+            installable = installable,
+        )
+    }
+
+    private val prefs by lazy { appContext.getSharedPreferences("updater", Context.MODE_PRIVATE) }
+
+    /** The last install address the server gave (e.g. "s.smartechworld.com/d"),
+     *  kept across restarts, so the setup screen can show it exactly when the
+     *  server can't be reached. Null until a release check has succeeded. */
+    fun lastDownloadAddress(): String? = runCatching { prefs.getString(KEY_DOWNLOAD_ADDRESS, null) }.getOrNull()
+
     /** Reset the state — used by the dismiss button on a Failed dialog. */
     fun dismiss() {
         _state.value = State.Idle
@@ -345,7 +390,11 @@ class Updater(
                     return@use null
                 }
                 val body = r.body?.string() ?: return@use null
-                json.decodeFromString<LatestReleaseDto>(body)
+                json.decodeFromString<LatestReleaseDto>(body).also { dto ->
+                    dto.downloadAddress?.trim()?.takeIf { it.isNotEmpty() && it.length <= 80 }?.let { addr ->
+                        if (addr != lastDownloadAddress()) prefs.edit().putString(KEY_DOWNLOAD_ADDRESS, addr).apply()
+                    }
+                }
             }
         }.getOrElse {
             LogBuffer.w(TAG, "release/latest fetch failed: ${it.message}")
@@ -688,6 +737,7 @@ class Updater(
 
     companion object {
         private const val TAG = "Updater"
+        private const val KEY_DOWNLOAD_ADDRESS = "downloadAddress"
 
         /** v0.1.52: hours-of-day (local) bracketing the auto-update
          *  window. Inclusive of start, exclusive of end — so 22..6 means
