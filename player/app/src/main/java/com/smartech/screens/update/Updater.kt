@@ -318,6 +318,41 @@ class Updater(
         }
     }
 
+    /** The newest release, as the first-run setup screen shows it. */
+    data class LatestInfo(
+        val versionName: String,
+        val versionCode: Int,
+        /** True when the release has an APK for this build's flavour. */
+        val installable: Boolean,
+    ) {
+        val isNewer: Boolean get() = installable && versionCode > BuildConfig.VERSION_CODE
+    }
+
+    /**
+     * What the newest release is, for the first-run setup screen's "Download
+     * latest update" button. Asks the server exactly as a press of the Update
+     * button does (trigger=manual, so the automatic-update cap never hides a
+     * newer version) but downloads nothing and leaves [state] alone. The
+     * endpoint is public, so a screen with no device secret yet can ask.
+     * Null when there's no server URL, no device id yet, or it couldn't be
+     * reached. It never asks without a device id: an anonymous check counts
+     * towards the server's "pressed Check for updates twice" detection for
+     * pre-0.2.22 players on the same network.
+     */
+    suspend fun peekLatest(): LatestInfo? {
+        val base = backendBaseUrlProvider()?.takeIf { it.isNotBlank() } ?: return null
+        if (runCatching { deviceIdProvider() }.getOrNull().isNullOrBlank()) return null
+        val latest = fetchLatest(base.trimEnd('/'), manual = true) ?: return null
+        if (latest.heldBack || latest.versionCode <= 0) return null
+        val isLegacy = BuildConfig.FLAVOR == "legacy"
+        val installable = if (isLegacy) !latest.legacyUrl.isNullOrBlank() else !latest.modernUrl.isNullOrBlank()
+        return LatestInfo(
+            versionName = latest.versionName ?: latest.tagName?.removePrefix("v") ?: "?",
+            versionCode = latest.versionCode,
+            installable = installable,
+        )
+    }
+
     /** Reset the state — used by the dismiss button on a Failed dialog. */
     fun dismiss() {
         _state.value = State.Idle

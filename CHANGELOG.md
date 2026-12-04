@@ -41,6 +41,15 @@ Rules:
   storage, which takes the load off the CMS. Off until the bucket and job are
   set up (jobs/screen_copies/README.md). Server-only; no app update.
 
+- **Update a new screen before setting it up.** On a fresh install, the setup
+  screen shows the app version and, when a newer one is out, an "Update
+  available" card with a **Download latest update** button. It downloads and
+  installs the newest player the same way the Update button in device admin
+  does, so it isn't held back by the automatic-update limit. It works with a
+  remote as well as touch. When nothing newer is out it just says "Up to
+  date". It also names the short install address (screens.smartechworld.com/d)
+  in case the download can't start.
+
 ## v0.2.25
 
 - **Sync groups no longer switch themselves off.** Every server restart used to
