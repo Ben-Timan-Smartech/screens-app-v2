@@ -47,8 +47,9 @@ Rules:
   installs the newest player the same way the Update button in device admin
   does, so it isn't held back by the automatic-update limit. It works with a
   remote as well as touch. When nothing newer is out it just says "Up to
-  date". It also names the short install address (screens.smartechworld.com/d)
-  in case the download can't start.
+  date". It also names the short install address the server gives
+  (s.smartechworld.com/d), remembering it for when the server can't be
+  reached, in case the download can't start.
 
 ## v0.2.25
 

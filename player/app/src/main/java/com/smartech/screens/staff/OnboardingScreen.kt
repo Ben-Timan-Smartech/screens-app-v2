@@ -141,6 +141,8 @@ fun OnboardingScreen(
     val updater = repository.updater
     var latest by remember { mutableStateOf<Updater.LatestInfo?>(null) }
     var latestChecked by remember { mutableStateOf(false) }
+    // The install address the server last gave (kept across restarts).
+    var serverAddress by remember { mutableStateOf(updater?.lastDownloadAddress()) }
     LaunchedEffect(serverUrl, updater) {
         if (updater == null) return@LaunchedEffect
         // The check says which screen is asking; make sure it has its id.
@@ -148,6 +150,7 @@ fun OnboardingScreen(
         while (true) {
             latest = runCatching { updater.peekLatest() }.getOrNull()
             latestChecked = true
+            serverAddress = updater.lastDownloadAddress() ?: serverAddress
             // Not reached yet (no Wi-Fi, server down): try again in 2 minutes.
             delay(if (latest == null) 120_000L else 30 * 60_000L)
         }
@@ -156,9 +159,11 @@ fun OnboardingScreen(
     val updaterState by (updater?.state ?: idleUpdater).collectAsState()
     val updateBusy = updaterState is Updater.State.Checking ||
         updaterState is Updater.State.Downloading || updaterState is Updater.State.Installing
-    // The short address people type on a tablet for the install page.
-    val downloadAddress = (serverUrl?.takeIf { it.isNotBlank() } ?: BuildConfig.API_BASE.removeSuffix("/api"))
-        .substringAfter("://").substringBefore("/") + "/d"
+    // The short address people type on a tablet for the install page: the
+    // one the server last gave (e.g. s.smartechworld.com/d), else the
+    // configured server's host + /d.
+    val downloadAddress = serverAddress ?: ((serverUrl?.takeIf { it.isNotBlank() } ?: BuildConfig.API_BASE.removeSuffix("/api"))
+        .substringAfter("://").substringBefore("/") + "/d")
 
     val ready =
         !region.isNullOrBlank() && !city.isNullOrBlank() &&

@@ -131,6 +131,9 @@ class Updater(
         val heldBack: Boolean = false,
         val heldBackReason: String? = null,
         val latestVersionName: String? = null,
+        // v0.2.26: the short install address to print, e.g.
+        // "s.smartechworld.com/d". Kept for when the server can't be reached.
+        val downloadAddress: String? = null,
     )
 
     /** Launch + periodic check on a tighter cadence than the original
@@ -353,6 +356,13 @@ class Updater(
         )
     }
 
+    private val prefs by lazy { appContext.getSharedPreferences("updater", Context.MODE_PRIVATE) }
+
+    /** The last install address the server gave (e.g. "s.smartechworld.com/d"),
+     *  kept across restarts, so the setup screen can show it exactly when the
+     *  server can't be reached. Null until a release check has succeeded. */
+    fun lastDownloadAddress(): String? = runCatching { prefs.getString(KEY_DOWNLOAD_ADDRESS, null) }.getOrNull()
+
     /** Reset the state — used by the dismiss button on a Failed dialog. */
     fun dismiss() {
         _state.value = State.Idle
@@ -380,7 +390,11 @@ class Updater(
                     return@use null
                 }
                 val body = r.body?.string() ?: return@use null
-                json.decodeFromString<LatestReleaseDto>(body)
+                json.decodeFromString<LatestReleaseDto>(body).also { dto ->
+                    dto.downloadAddress?.trim()?.takeIf { it.isNotEmpty() && it.length <= 80 }?.let { addr ->
+                        if (addr != lastDownloadAddress()) prefs.edit().putString(KEY_DOWNLOAD_ADDRESS, addr).apply()
+                    }
+                }
             }
         }.getOrElse {
             LogBuffer.w(TAG, "release/latest fetch failed: ${it.message}")
@@ -723,6 +737,7 @@ class Updater(
 
     companion object {
         private const val TAG = "Updater"
+        private const val KEY_DOWNLOAD_ADDRESS = "downloadAddress"
 
         /** v0.1.52: hours-of-day (local) bracketing the auto-update
          *  window. Inclusive of start, exclusive of end — so 22..6 means
