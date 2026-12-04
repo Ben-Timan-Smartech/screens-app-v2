@@ -3,41 +3,58 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#141414">
+<meta name="theme-color" content="#F7F6F2">
 <title>Set up a screen · Screens</title>
+<script>try{var t=localStorage.getItem('screens.dark');document.documentElement.dataset.theme=t==='1'?'dark':t==='0'?'light':(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}catch(e){}</script>
 <style>
+/* Mirrors the CMS tokens (app/styles/tokens.css): Ink + Bone, hairline borders,
+   2/4 px radii, phosphor-mint accent in dark. Kept to the few rules this page
+   needs so it stays a few KB on a weak signal. The CMS typeface (47 KB) is
+   only fetched on a fast connection with data saving off; otherwise the
+   system font stands in. */
+:root{--i0:#141414;--i1:#1F1F1F;--i2:#2F2E2A;--i4:#6E6B62;--i5:#9A968A;--i8:#E2DED3;--i9:#EFEDE6;--i10:#F7F6F2;--paper:#fff;--line:#E2DED3;--strong:#D4CFC0;--acc:#141414;--acc-h:#2F2E2A;--on:#F7F6F2;--ok:#2F6B3B;--okbg:#E4EFDD;--okd:#3D8C4B;--warn:#8A5A12;--warnbg:#F6E9C6;--err:#A63824;--errbg:#F5DAD0;--errd:#C8674A}
+[data-theme=dark]{--i0:#EEF3F3;--i1:#DDE4E4;--i2:#BFCACA;--i4:#7E8B8B;--i5:#5C6669;--i8:#1F262B;--i9:#141A1F;--i10:#07090B;--paper:#141A1F;--line:rgba(180,220,220,.08);--strong:rgba(180,220,220,.16);--acc:#4EE7B4;--acc-h:#62EFC0;--on:#07090B;--ok:#6BE0A8;--okbg:rgba(107,224,168,.14);--okd:#6BE0A8;--warn:#FFB84D;--warnbg:rgba(255,184,77,.14);--err:#FF7A5C;--errbg:rgba(255,122,92,.14);--errd:#FF7A5C}
 *{box-sizing:border-box}
-body{margin:0;background:#F7F6F2;color:#141414;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:480px;margin:0 auto;padding:20px 16px 48px}
-.top{display:flex;align-items:center;gap:10px;margin-bottom:24px;color:#6E6B62;font-size:14px}
-.logo{width:32px;height:32px;border-radius:8px;background:#141414;color:#F7F6F2;display:flex;align-items:center;justify-content:center;font-weight:500}
-h1{font-size:24px;font-weight:500;margin:0 0 6px;letter-spacing:-.2px}
-.sub{color:#6E6B62;font-size:14px;margin:0 0 20px}
-.lbl{display:block;font-size:13px;color:#6E6B62;margin:0 0 6px}
-.field{width:100%;height:46px;font-size:16px;color:#141414;background:#fff;border:1px solid #CFCAbd;border-radius:4px;padding:0 12px;-webkit-appearance:none;appearance:none}
-select.field{background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%236E6B62' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 12px center;padding-right:32px}
-.field:disabled{opacity:.6}
+html,body{background:var(--i10)}
+body{margin:0;color:var(--i2);font:15px/1.5 'PP Neue Montreal',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;letter-spacing:-.005em;-webkit-font-smoothing:antialiased}
+main{max-width:480px;margin:0 auto;padding:18px 16px 40px}
+.top{display:flex;align-items:center;gap:8px;padding:0 0 18px;margin:0 0 22px;border-bottom:1px solid var(--line);color:var(--i0)}
+.top svg{width:20px;height:20px;flex:none}
+.top b{font-size:16px;font-weight:500;letter-spacing:-.02em}
+.top span{font-size:13px;color:var(--i4);padding-left:9px;margin-left:3px;border-left:1px solid var(--line)}
+.eb{font-size:11px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:var(--i4);margin:0 0 6px}
+h1{font-size:22px;font-weight:500;letter-spacing:-.02em;color:var(--i0);margin:0 0 6px;line-height:1.25}
+.sub{color:var(--i4);font-size:14px;margin:0 0 20px}
+.lbl{display:block;font-size:12px;font-weight:500;color:var(--i2);margin:0 0 6px}
+.field{width:100%;height:44px;font:inherit;font-size:16px;color:var(--i1);background:var(--i10);border:1px solid var(--strong);border-radius:2px;padding:0 12px;-webkit-appearance:none;appearance:none;outline:none}
+.field:focus{border-color:var(--i0)}
+select.field{background:var(--i10) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%239A968A' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 12px center;padding-right:32px}
+.field:disabled{opacity:.5}
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:3px;text-transform:uppercase}
 .row{margin-bottom:16px}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
-.hint{font-size:13px;color:#8A867B;margin:6px 0 0}
-.warn{font-size:13px;color:#9A5B00;margin:6px 0 0}
-.err{font-size:14px;color:#B42318;margin:8px 0}
-.btn{display:flex;align-items:center;justify-content:center;width:100%;height:50px;border:0;border-radius:4px;background:#141414;color:#F7F6F2;font:500 16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;text-decoration:none;cursor:pointer}
-.btn:disabled{background:#B9B5AA;cursor:default}
-.btn.sec{background:#fff;color:#141414;border:1px solid #CFCAbd}
+.hint{font-size:12.5px;color:var(--i4);margin:6px 0 0}
+.warn{font-size:12.5px;color:var(--warn);margin:6px 0 0}
+.err{font-size:13px;color:var(--err);margin:8px 0}
+.btn{display:flex;align-items:center;justify-content:center;width:100%;height:46px;border:0;border-radius:2px;background:var(--acc);color:var(--on);font:inherit;font-size:15px;font-weight:500;text-decoration:none;cursor:pointer;transition:background .1s}
+.btn:hover{background:var(--acc-h)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.sec{background:var(--i10);color:var(--i1);border:1px solid var(--strong)}
+.btn.sec:hover{background:var(--i8)}
 .stack{display:flex;flex-direction:column;gap:10px}
-.note{border-radius:6px;padding:12px 14px;font-size:14px;margin:0 0 16px}
-.note.ok{background:#E3F1E4}.note.warn{background:#FBEFD9}.note.err{background:#FBE4E1}
-.dev{display:flex;align-items:center;gap:12px;background:#fff;border:1px solid #E2DED3;border-radius:6px;padding:12px 14px;margin:0 0 20px}
-.dot{width:8px;height:8px;border-radius:50%;flex:none;background:#C0392B}.dot.on{background:#2F8A3B}
-.dev small{display:block;color:#8A867B;font-size:12.5px;overflow-wrap:anywhere}
+.note{border-radius:4px;padding:12px 14px;font-size:14px;margin:0 0 16px;color:var(--i1)}
+.note.ok{background:var(--okbg)}.note.warn{background:var(--warnbg)}.note.err{background:var(--errbg)}
+.dev{display:flex;align-items:center;gap:12px;background:var(--i9);border:1px solid var(--line);border-radius:4px;padding:12px 14px;margin:0 0 20px;color:var(--i1)}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--errd)}.dot.on{background:var(--okd)}
+.dev small{display:block;color:var(--i4);font-size:12.5px;overflow-wrap:anywhere}
 .gsi{min-height:44px;margin:8px 0}
+.foot{margin-top:28px;padding-top:14px;border-top:1px solid var(--line);font-size:12.5px;color:var(--i4)}
+.foot b{color:var(--i1);font-weight:500;font-family:ui-monospace,Menlo,Consolas,monospace}
 .hide{display:none}
 </style>
 </head>
 <body>
-<main><div class="top"><div class="logo">S</div>Screens · Smartech Group</div><div id="app"></div></main>
+<main><div class="top"><svg viewBox="0 0 96 96" aria-hidden="true"><rect x="10" y="6" width="76" height="14" fill="currentColor"/><circle cx="48" cy="42" r="6" fill="currentColor"/><circle cx="48" cy="54" r="6" fill="currentColor"/><rect x="10" y="76" width="76" height="14" fill="currentColor"/></svg><b>Screens</b><span>Smartech Group</span></div><div id="app"></div><p class="foot" id="foot"></p></main>
 <script id="d" type="application/json">__DATA__</script>
 <script>
 (function(){
@@ -51,6 +68,7 @@ function last(){try{return JSON.parse(sessionStorage.getItem(LAST)||'{}')||{}}ca
 function keep(v){try{sessionStorage.setItem(LAST,JSON.stringify(v))}catch(e){}}
 function post(url,body){return fetch(url,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json().catch(function(){return{}}).then(function(d){return{ok:r.ok,status:r.status,data:d}})})}
 var TITLE='Set up a screen';
+if(D.downloadAddress){var f=document.getElementById('foot');f.appendChild(document.createTextNode('Need the app on a new screen? In its browser, type '));f.appendChild(h('b',{text:D.downloadAddress}))}
 var EXPIRED=function(c){return 'Code '+c+" has expired or doesn't exist. Codes last 30 minutes and the screen shows a new one by itself, so scan it again or type the new code."};
 
 function entry(){
@@ -85,11 +103,15 @@ function signIn(){
   document.head.appendChild(s);
 }
 
-function finished(name,by,fresh){
+// The screen's own page in the CMS, where its content is managed.
+function screenUrl(dev,store){return dev?'/#/screens/'+encodeURIComponent(store||'unassigned')+'/'+encodeURIComponent(dev):'/'}
+function finished(name,by,fresh,dev,store){
+  var url=screenUrl(dev,store),go=h('a',{cls:'btn',href:url,text:dev?'Open '+name+' in the CMS':'Go to the CMS'});
   show(head(fresh?'Screen set up':'Already set up'),
-    note('ok',fresh?name+' is set up. The screen picks this up within a few seconds and starts playing its splash. Add content to it from the CMS.'
+    note('ok',fresh?name+' is set up. The screen picks this up within a few seconds and starts playing its splash.'+(dev?' Opening its page in the CMS so you can add content…':'')
                    :'This screen was set up as '+name+(by?' by '+by:'')+'. It starts playing within a few seconds of being set up.'),
-    h('div',{cls:'stack'},h('a',{cls:'btn',href:'/setup',text:'Set up another screen'}),h('a',{cls:'btn sec',href:'/',text:'Go to the CMS'})));
+    h('div',{cls:'stack'},go,h('a',{cls:'btn sec',href:'/setup',text:'Set up another screen'})));
+  if(fresh&&dev)setTimeout(function(){location.assign(url)},1500);
 }
 
 function form(){
@@ -145,9 +167,9 @@ function form(){
     var body={region:regionOf[st.city],city:st.city,storeId:st.s.id,concept:st.cA?concept.value:'',
               floor:st.fA?floor.value:'',table:st.fA?table.value:'',screenCode:name.value.trim()};
     post('/api/setup/'+encodeURIComponent(D.code),body).then(function(x){
-      if(x.ok){keep({storeId:body.storeId,concept:body.concept,floor:body.floor});finished(x.data.name||body.screenCode,null,true);return}
+      if(x.ok){keep({storeId:body.storeId,concept:body.concept,floor:body.floor});finished(x.data.name||body.screenCode,null,true,x.data.deviceId||I.deviceId,x.data.storeId||body.storeId);return}
       if(x.status===404){show(head(TITLE),note('warn',EXPIRED(D.code)),entry());return}
-      if(x.status===409){finished(body.screenCode,null,false);return}
+      if(x.status===409){finished(body.screenCode,null,false,I.deviceId,body.storeId);return}
       if(x.status===401){location.reload();return}
       if(x.status===403){show(head(TITLE),note('warn',"Your account can't set up screens. Ask an admin for a role that can push to screens."));return}
       fail((x.data&&(x.data.detail||x.data.error))||('Error '+x.status));
@@ -169,11 +191,12 @@ function form(){
   state();
 }
 
+try{var nc=navigator.connection;if(nc&&!nc.saveData&&nc.effectiveType==='4g'&&window.FontFace)new FontFace('PP Neue Montreal','url(/fonts/PPNeueMontreal-Regular.woff2)',{weight:'400 500'}).load().then(function(f){document.fonts.add(f)},function(){})}catch(e){}
 if(!D.user)signIn();
 else if(!D.canSetUp)show(head(TITLE),note('warn',"Your account can't set up screens. Ask an admin for a role that can push to screens, then scan the code again."));
 else if(!D.code)show(head(TITLE,"Turn on the new screen and it shows a QR code. Scan it with your phone's camera, or type the code underneath it here."),entry());
 else if(D.error==='unknown')show(head(TITLE),note('warn',EXPIRED(D.code)),entry());
-else if(D.info&&D.info.status==='done'){var l=D.info.location||{};finished(l.screenCode||'this screen',D.info.doneBy,false)}
+else if(D.info&&D.info.status==='done'){var l=D.info.location||{};finished(l.screenCode||'this screen',D.info.doneBy,false,D.info.deviceId,l.storeId)}
 else if(D.info)form();
 })();
 </script>

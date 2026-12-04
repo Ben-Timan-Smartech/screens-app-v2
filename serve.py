@@ -437,6 +437,27 @@ def _release_hold_reason(params: dict, user_agent: str, client_ip: str, version:
     return None
 
 
+# The address people type on a tablet to get the player: the shortest route to
+# the download page. Tablet keyboards are slow and often capitalise the first
+# letter, so /d (any case) is the one we print; /download and /install still
+# work. Host comes from SCREENS_PUBLIC_URL so a test server prints its own.
+DOWNLOAD_SHORT_PATH = "/d"
+_DOWNLOAD_PAGE_PATHS = ("/d", "/download", "/install")
+
+
+def _public_host(host_header: str = "") -> str:
+    """Host people type, e.g. "screens.smartechworld.com" (no scheme)."""
+    url = (auth.PUBLIC_URL or "").strip()
+    host = re.sub(r"^https?://", "", url).split("/", 1)[0] if url else ""
+    return host or (host_header or "").strip() or "screens.smartechworld.com"
+
+
+def _download_short_address(host_header: str = "") -> str:
+    """The download address to print for people to type, e.g.
+    "screens.smartechworld.com/d"."""
+    return _public_host(host_header) + DOWNLOAD_SHORT_PATH
+
+
 def _held_back_release(info: dict, reason: str, identified: bool, client_ip: str) -> dict:
     """What a held-back player is told."""
     held = {
@@ -459,7 +480,7 @@ def _held_back_release(info: dict, reason: str, identified: bool, client_ip: str
     held["versionName"] = f"{info.get('versionName')} is available. " + (
         "Press Check for updates again now to install it. The first press"
         if _second_press_works(seen, now) else
-        "Install it from screens.smartechworld.com/download or press Update on this screen in the CMS. This button")
+        f"Install it from {_download_short_address()} or press Update on this screen in the CMS. This button")
     return held
 
 # MEDIA_DIR / SPLASH_DIR are overridable via environment so the same code
@@ -4867,6 +4888,7 @@ def _setup_info(code: str) -> dict | None:
     last = s.get("lastHeartbeat") or 0
     return {
         "code":      code,
+        "deviceId":  device_id,     # so the phone page can open the screen in the CMS
         "status":    "done" if entry.get("location") else "waiting",
         "expiresIn": int(entry["expiresAt"] - now),
         "doneBy":    entry.get("doneBy"),
@@ -5584,18 +5606,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # videos), so this must not sit behind a CMS session.
         if raw_path.startswith("/interactive/"):
             self._serve_interactive(raw_path); return
-        if raw_path == "/apk":
+        # Matched in any case: tablet keyboards often capitalise the first
+        # letter ("/D", "/Apk"), and these are typed by hand.
+        low_path = raw_path.lower()
+        if low_path == "/apk":
             self._serve_release_download("modern"); return
-        if raw_path == "/apk/legacy":
+        if low_path == "/apk/legacy":
             self._serve_release_download("legacy"); return
-        if raw_path == "/apk/modern":
+        if low_path == "/apk/modern":
             self._serve_release_download("modern"); return
         # Public, no-sign-in landing page for installing / re-installing the
         # player APK. The point: hand someone (or a tablet's own browser) a
-        # single URL — screens.smartechworld.com/download — where they pick
+        # single short URL — screens.smartechworld.com/d — where they pick
         # modern vs legacy, see the current version, and can re-tap to
-        # re-trigger a download when the in-app updater stalls.
-        if raw_path in ("/download", "/install"):
+        # re-trigger a download when the in-app updater stalls. /download
+        # and /install are kept for links already out there.
+        if low_path in _DOWNLOAD_PAGE_PATHS:
             self._serve_download_page(); return
         # Phone setup: the QR on a new tablet's setup screen points here. A
         # few KB of plain HTML with its data inline (see _serve_setup_page),
@@ -7424,7 +7450,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 tone="ok",
                 target=device_id,
             )
-            self._send_json({"ok": True, "name": name})
+            # deviceId + storeId let the phone page go straight to the
+            # screen's page in the CMS (#/screens/<storeId>/<deviceId>).
+            self._send_json({"ok": True, "name": name, "deviceId": device_id,
+                             "storeId": loc.get("storeId") or ""})
             return
 
         if path == "/api/screens/register":
@@ -9783,6 +9812,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             "info":           None,
             "taxonomy":       None,
             "error":          None,
+            "downloadAddress": _download_short_address(self.headers.get("Host") or ""),
         }
         if can and code:
             info = _setup_info(code)
@@ -9884,6 +9914,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             "Version lookup is temporarily unavailable — the download buttons "
             "below still fetch the latest build."
         )
+        short_addr = html.escape(_download_short_address(self.headers.get("Host") or ""))
         notes_link = (
             f'<a class="notes" href="{html.escape(release_url)}" target="_blank" '
             f'rel="noopener noreferrer">Release notes ↗</a>'
@@ -9936,6 +9967,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
   .help li {{ margin-bottom: 4px; }}
   .notes {{ display: inline-block; margin-top: 14px; font-size: 13px; color: #7aa2f7; text-decoration: none; }}
   .foot {{ margin-top: 28px; font-size: 11.5px; color: #5a5a62; text-align: center; }}
+  .short {{ font-size: 13px; color: #9a9aa2; margin: -14px 0 22px; }}
+  .short strong {{ color: #fafafa; font-weight: 600; font-family: ui-monospace, Menlo, Consolas, monospace; }}
 </style>
 </head>
 <body>
@@ -9943,6 +9976,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     <div class="kicker">Smartech Screens</div>
     <h1>Install the player</h1>
     <p class="ver">{ver_line}</p>
+    <p class="short">To open this page on another screen, type <strong>{short_addr}</strong></p>
     <p class="detect">{detect_line}</p>
     {modern_btn}
     {legacy_btn}
