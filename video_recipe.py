@@ -170,12 +170,13 @@ def top_atoms(path, limit: int = 12) -> list[str]:
     return order
 
 
-def probe(path, ffprobe: str = "ffprobe") -> dict | None:
-    """Facts about the first video stream, or None if it can't be read."""
+def probe(path, ffprobe: str = "ffprobe", input_opts=(), timeout: float = 60) -> dict | None:
+    """Facts about the first video stream, or None if it can't be read.
+    `input_opts` go before the input (e.g. `-headers` for a URL source)."""
     try:
         res = subprocess.run(
-            [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_streams", "-show_format",
-             "-of", "json", str(path)], capture_output=True, timeout=60)
+            [ffprobe, "-v", "error", *input_opts, "-select_streams", "v:0", "-show_streams",
+             "-show_format", "-of", "json", str(path)], capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if res.returncode != 0:

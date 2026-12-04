@@ -706,6 +706,9 @@ def collect_videos_drive() -> list[dict]:
                 "width":       width,
                 "height":      height,
                 "heavy":       heavy or None,
+                # Drive's checksum of this version of the file: serve.py only
+                # serves a screen copy made from the same version.
+                "md5":         f.get("md5Checksum"),
             })
     return out
 
@@ -858,6 +861,7 @@ def _classify_inventory(brands_id: str, inventory: list[dict]) -> list[dict]:
             "mediaUrl":    media_url,
             "width":       None,
             "height":      None,
+            "md5":         vf.get("md5Checksum"),
         })
     return out
 

@@ -913,6 +913,8 @@ const DriveSyncTab = () => {
             : 'Checks every 10 minutes while the server is running, with a full re-scan once a day. Click Sync now to run one straight away.'} />
       </div>
 
+      <ScreenCopiesPanel />
+
       {info?.lastError && (
         <div style={{
           padding: 14, border: 'var(--border)', borderRadius: 10,
@@ -924,6 +926,95 @@ const DriveSyncTab = () => {
         </div>
       )}
     </>
+  );
+};
+
+// Storage plan steps 1-2 (04/12/2026): how many videos have a screen copy in
+// the media bucket, and how each store downloads them. Copies are made by the
+// screen-copies job; /media serves a copy when there is one, Drive otherwise.
+const ScreenCopiesPanel = () => {
+  const [st, setSt] = React.useState(null);
+  const [cfg, setCfg] = React.useState(null);
+  const [saving, setSaving] = React.useState('');
+  const load = React.useCallback(async () => {
+    try {
+      const [a, b] = await Promise.all([
+        fetch('/api/screen-copies/status', { cache: 'no-store' }),
+        fetch('/api/media-delivery', { cache: 'no-store' }),
+      ]);
+      if (a.ok) setSt(await a.json());
+      if (b.ok) setCfg(await b.json());
+    } catch (_) { /* keep last */ }
+  }, []);
+  React.useEffect(() => {
+    load();
+    const id = setInterval(load, 60000);
+    return () => clearInterval(id);
+  }, [load]);
+
+  const setMode = async (storeId, mode) => {
+    setSaving(storeId);
+    try {
+      const r = await fetch('/api/media-delivery', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ storeId, mode: mode === 'proxy' ? null : mode }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      setCfg({ ...cfg, ...(await r.json()) });
+      showToast(mode === 'redirect' ? 'Screens there now download straight from storage' : 'Screens there now download through the CMS', 'ok');
+    } catch (e) {
+      showToast(`Couldn't save: ${e.message}`, 'err');
+    } finally {
+      setSaving('');
+    }
+  };
+
+  if (!st) return null;
+  const lib = st.library || {};
+  const ready = st.configured
+    ? `Screen copies: ${(lib.withCopy || 0).toLocaleString()} of ${(lib.videos || 0).toLocaleString()} ready`
+      + (st.errors ? ` · ${st.errors.toLocaleString()} couldn't be made` : '')
+      + (lib.stale ? ` · ${lib.stale.toLocaleString()} waiting for a newer Drive version` : '')
+    : 'Screen copies aren\'t set up yet: screens get the original files from Drive.';
+  const stores = (typeof allStores === 'function') ? allStores() : (window.MOCK_STORES || []);
+
+  return (
+    <div style={{ border: 'var(--border)', borderRadius: 10, background: 'var(--ink-10)', marginBottom: 16 }}>
+      <SettingsRow
+        label="Screen copies"
+        sub={st.configured
+          ? `${ready}. Each video is copied to the screen recipe (1920×1080 or 1080×1920, padded, H.264) in Cloud Storage; screens get the copy, Drive keeps the original.`
+          : ready}>
+        <Chip tone={st.configured ? (lib.videos && lib.withCopy >= lib.videos ? 'ok' : 'info') : 'outline'}>
+          {st.configured ? 'Cloud Storage' : 'Off'}
+        </Chip>
+      </SettingsRow>
+      {cfg && cfg.available && (
+        <SettingsRow
+          label="Video delivery"
+          sub="Through the CMS works everywhere. Straight from storage skips the CMS server, but some store networks only allow the CMS address, so switch one store and check a screen first.">
+          <div style={{ display: 'grid', gap: 6 }}>
+            {stores.map(sto => (
+              <label key={sto.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--ink-2)', justifyContent: 'space-between' }}>
+                <span>{sto.name || sto.id}</span>
+                <select
+                  value={(cfg.stores || {})[sto.id] || 'proxy'}
+                  disabled={saving === sto.id}
+                  onChange={(e) => setMode(sto.id, e.target.value)}
+                  style={{
+                    height: 28, padding: '0 10px', border: 'var(--border-strong)', borderRadius: 2,
+                    fontSize: 12, fontFamily: 'inherit', color: 'var(--ink-1)', background: 'var(--ink-10)',
+                  }}>
+                  <option value="proxy">Through the CMS</option>
+                  <option value="redirect">Straight from storage</option>
+                </select>
+              </label>
+            ))}
+          </div>
+        </SettingsRow>
+      )}
+    </div>
   );
 };
 

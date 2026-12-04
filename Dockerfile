@@ -59,6 +59,9 @@ COPY auth.py         /app/auth.py
 # Without these the server won't even import: serve.py imports video_recipe.
 COPY video_recipe.py   /app/video_recipe.py
 COPY video-recipe.json /app/video-recipe.json
+# Storage plan step 2 (04/12/2026): reads the screen-copy records and streams
+# copies from the media bucket. serve.py imports it, so it must ship.
+COPY media_copies.py   /app/media_copies.py
 COPY app/            /app/app/
 COPY brand/          /app/brand/
 # v0.1.92: guided-experience HTML (interactive/<name>.html), served read-only

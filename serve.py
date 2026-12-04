@@ -48,6 +48,7 @@ except ImportError:
 import db          # noqa: E402  (after drive_client import-guard above)
 import auth        # noqa: E402
 import video_recipe  # noqa: E402  (the shared screen video recipe; stdlib only)
+import media_copies  # noqa: E402  (screen copies in Cloud Storage; stdlib only)
 
 PROJECT = Path(__file__).resolve().parent
 APP_DIR = PROJECT / "app"
@@ -568,6 +569,12 @@ MANUAL_PRICES_JSON = Path(os.environ.get("SCREENS_MANUAL_PRICES_PATH", _state_pa
 PROMOTIONS_JSON = Path(os.environ.get("SCREENS_PROMOTIONS_PATH", _state_path_default("promotions.json")))
 # v0.2.26: videos that show another library video's product card (see _card_links).
 CARD_LINKS_JSON = Path(os.environ.get("SCREENS_CARD_LINKS_PATH", _state_path_default("card_links.json")))
+# Storage plan step 2 (04/12/2026): how each store / screen downloads screen
+# copies. {"stores": {storeId: mode}, "screens": {deviceId: mode}}, mode
+# "proxy" (default: /media streams the copy) or "redirect" (/media answers
+# with a 302 to the copy in the bucket). Written only by an operator.
+MEDIA_DELIVERY_JSON = Path(os.environ.get("SCREENS_MEDIA_DELIVERY_PATH",
+                                          _state_path_default("media_delivery.json")))
 # v0.2.15: what a location is. "retail" (the default, and what every store
 # saved before this had) or "office" — offices have no in-store concept.
 _STORE_KINDS = ("retail", "office")
@@ -640,6 +647,7 @@ _promotions: dict = {"entries": [], "lastActive": []}
 # description, photo, prices and promotions. For a file with no card of its
 # own, such as a CMS upload a Drive re-scan has dropped from the library.
 _card_links: dict[str, dict] = {}
+_media_delivery: dict = {"stores": {}, "screens": {}}
 # v0.1.96: uploaded guided experiences (the vendored interactive/*.html aren't
 # in here — see _list_experiences). {id, name, brand, filename, sizeBytes,
 # uploadedAt, uploadedBy}
@@ -3069,9 +3077,28 @@ def _library_with_logos() -> tuple[dict, str]:
             })
         out["brands"] = brands_out
 
+    # Screen copies: the size and dimensions a screen actually downloads.
+    copies_tag = ""
+    if _COPY_MAP is not None and isinstance(out.get("videos"), list):
+        copies_tag = f"-c{_COPY_MAP.version}"
+        overlaid = []
+        for v in out["videos"]:
+            did = _drive_id_from_media(v.get("mediaUrl")) if v.get("type", "video") == "video" else None
+            rec = _copy_for_drive_id(did) if did else None
+            if rec:
+                v = {**v, "heavy": None,
+                     "screenCopy": {"method": rec.get("method"), "recipeVersion": rec.get("recipeVersion"),
+                                    "originalMb": v.get("sizeMb")}}
+                if rec.get("bytes"):
+                    v["sizeMb"] = round(rec["bytes"] / (1024 * 1024), 1)
+                if rec.get("width") and rec.get("height"):
+                    v["width"], v["height"] = rec["width"], rec["height"]
+            overlaid.append(v)
+        out["videos"] = overlaid
+
     etag = (
         f'"lib-{int(_LIBRARY_CACHE.get("mtime") or 0)}'
-        f'-{_BRAND_LOGO_CACHE["hash"]}-{_TMRW_VIDEOS_CACHE["hash"]}"'
+        f'-{_BRAND_LOGO_CACHE["hash"]}-{_TMRW_VIDEOS_CACHE["hash"]}{copies_tag}"'
     )
     return out, etag
 
@@ -3095,6 +3122,99 @@ def _media_path(url: str | None) -> str:
         return urllib.parse.unquote(urllib.parse.urlsplit(url or "").path)
     except ValueError:
         return ""
+
+
+# ── Screen copies (storage plan steps 1-2, approved 04/12/2026) ──────────
+# The screen-copies job (jobs/screen_copies/) keeps a recipe-made copy of every
+# Drive video in a Cloud Storage bucket (see media_copies.py). /media/<driveId>
+# serves the copy instead of the Drive original, behind the same link every
+# screen already has, so every app version gets it with no update. Drive stays
+# the fallback: no copy yet, or Drive has a newer version of the file than the
+# copy was made from (library `md5` vs the record's `sourceMd5`).
+_COPY_MAP = media_copies.CopyMap() if media_copies.is_configured() else None
+MEDIA_DELIVERY_MODES = ("proxy", "redirect")
+
+
+def _drive_id_from_media(url: str | None) -> str | None:
+    path = _media_path(url)
+    if not path.startswith("/media/"):
+        return None
+    seg = path[len("/media/"):].strip("/")
+    if not seg or "/" in seg:
+        return None
+    if drive_client is not None and not drive_client.looks_like_drive_id(seg):
+        return None
+    return seg
+
+
+def _copy_for_drive_id(file_id: str | None) -> dict | None:
+    """The screen copy to serve for this Drive file, or None for Drive."""
+    if _COPY_MAP is None or not file_id:
+        return None
+    rec = _COPY_MAP.get(file_id)
+    if not rec or not rec.get("object"):
+        return None
+    md5 = (_library_lookup_by_drive_id(file_id) or {}).get("md5")
+    if md5 and rec.get("sourceMd5") and md5 != rec["sourceMd5"]:
+        return None          # the file changed on Drive since; the job will catch up
+    return rec
+
+
+def _delivery_mode_for(device_id: str | None, store_id: str | None) -> str:
+    """"redirect" or "proxy" for this screen: its own setting, else its store's.
+    Redirect needs public bucket links (SCREENS_MEDIA_LINKS=public)."""
+    if _COPY_MAP is None or media_copies.links_mode() != "public":
+        return "proxy"
+    mode = (_media_delivery.get("screens") or {}).get(device_id) if device_id else None
+    if mode not in MEDIA_DELIVERY_MODES:
+        mode = (_media_delivery.get("stores") or {}).get(store_id) if store_id else None
+    return mode if mode in MEDIA_DELIVERY_MODES else "proxy"
+
+
+def _with_screen_copy(item: dict, mode: str) -> dict:
+    """A playlist item with its screen copy's size and dimensions (the player's
+    decoder guard reads sizeMb). For a "redirect" screen its link gains
+    ?via=bucket, so /media answers with a 302 to the copy. Never the bucket URL
+    itself: the player sends its device token as an Authorization header on
+    every request, which Cloud Storage would refuse; OkHttp drops Authorization
+    when it follows a redirect to another host, and keeps Range."""
+    did = _drive_id_from_media(item.get("url"))
+    rec = _copy_for_drive_id(did) if did else None
+    if not rec:
+        return item
+    out = dict(item)
+    if rec.get("bytes"):
+        out["sizeMb"] = round(rec["bytes"] / (1024 * 1024), 1)
+    if rec.get("width") and rec.get("height"):
+        out["width"], out["height"] = rec["width"], rec["height"]
+    if mode == "redirect":
+        base = (item.get("url") or "").split("#", 1)[0]
+        if "via=bucket" not in base:
+            out["url"] = base + ("&" if "?" in base else "?") + "via=bucket"
+    return out
+
+
+def _screen_copies_status() -> dict:
+    """Counts for Settings > Drive and GET /api/screen-copies/status."""
+    out: dict = {"configured": _COPY_MAP is not None,
+                 "bucket": media_copies.bucket(), "links": media_copies.links_mode()}
+    if _COPY_MAP is None:
+        return out
+    out.update(_COPY_MAP.stats())
+    videos = [v for v in (_load_library().get("videos") or [])
+              if v.get("type", "video") == "video" and (v.get("mediaUrl") or "").startswith("/media/")]
+    with_copy = stale = 0
+    for v in videos:
+        did = _drive_id_from_media(v.get("mediaUrl"))
+        if not did:
+            continue
+        rec = _COPY_MAP.get(did)
+        if rec and _copy_for_drive_id(did):
+            with_copy += 1
+        elif rec:
+            stale += 1
+    out["library"] = {"videos": len(videos), "withCopy": with_copy, "stale": stale}
+    return out
 
 
 # v0.2.26: whether each product photo can actually be loaded by a screen. A
@@ -3657,6 +3777,7 @@ def _load_state_from_disk() -> None:
             (MANUAL_PRICES_JSON, "_manual_prices"),
             (PROMOTIONS_JSON, "_promotions"),
             (CARD_LINKS_JSON, "_card_links"),
+            (MEDIA_DELIVERY_JSON, "_media_delivery"),
         ]:
             if not path.is_file():
                 continue
@@ -3695,6 +3816,9 @@ def _load_state_from_disk() -> None:
                 elif target_name == "_card_links":
                     _card_links.clear()
                     _card_links.update(raw)
+                elif target_name == "_media_delivery":
+                    _media_delivery["stores"] = dict(raw.get("stores") or {})
+                    _media_delivery["screens"] = dict(raw.get("screens") or {})
                 else:
                     _sync_groups = raw
                 print(f"[state] loaded {len(raw)} entries from {path}", file=sys.stderr)
@@ -6318,6 +6442,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     enriched_items = []
                     skipped_ids = []
                     want_card = bool(s.get("productCard"))
+                    delivery = _delivery_mode_for(screen_id, location.get("storeId"))
                     for it in s["items"]:
                         # An item with no video file would make the player
                         # throw away the whole state (see _playable_item).
@@ -6354,7 +6479,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                             card = _product_card_for(it, city=(location.get("city") or "").upper() or None)
                             if card:
                                 merged.update(card)
-                        enriched_items.append(merged)
+                        enriched_items.append(_with_screen_copy(merged, delivery))
                     if skipped_ids and _UNPLAYABLE_LOGGED.get(screen_id) != s["revision"]:
                         _UNPLAYABLE_LOGGED[screen_id] = s["revision"]
                         print(f"[state] {screen_id}: skipped {len(skipped_ids)} playlist item(s) "
@@ -6516,10 +6641,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         # there's no download gap. Empty list is the
                         # common case (no signed-off events relevant to
                         # this screen); older tablets ignore the field.
-                        "preload":     _preload_items_for_screen(
+                        "preload":     [_with_screen_copy(p, delivery) for p in _preload_items_for_screen(
                             screen_id,
                             (location or {}).get("storeId"),
-                        ),
+                        )],
                         "serverNowMs": int(time.time() * 1000),
                         # Display mode override (v0.1.14). null means
                         # "leave it alone." Non-null is a modeId the
@@ -6798,6 +6923,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 else:
                     out = {"prices": dict(_manual_prices)}
             self._send_json(out)
+            return
+
+        # Storage plan step 1-2 (04/12/2026): how far the screen copies have
+        # got, for Settings > Drive. Signed-in only.
+        if path == "/api/screen-copies/status":
+            if self._current_user() is None:
+                self._send_json({"error": "unauthenticated"}, status=401)
+                return
+            self._send_json(_screen_copies_status())
+            return
+
+        # How each store / screen downloads screen copies (proxy | redirect).
+        if path == "/api/media-delivery":
+            if self._current_user() is None:
+                self._send_json({"error": "unauthenticated"}, status=401)
+                return
+            with _STATE_LOCK:
+                cfg = {"stores": dict(_media_delivery.get("stores") or {}),
+                       "screens": dict(_media_delivery.get("screens") or {})}
+            self._send_json({**cfg, "modes": list(MEDIA_DELIVERY_MODES),
+                             "available": _COPY_MAP is not None and media_copies.links_mode() == "public"})
             return
 
         if path == "/api/library":
@@ -7864,6 +8010,40 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Shows a library video's product card (name, description, photo,
         # prices, promotions) on another video, such as a CMS upload a Drive
         # re-scan has dropped from the library. An empty `from` removes it.
+        # Storage plan step 2: POST /api/media-delivery
+        #   { storeId | deviceId, mode: "proxy" | "redirect" | null }
+        # null clears it (a screen then follows its store; a store, proxy).
+        if path == "/api/media-delivery":
+            actor = self._require_perm("settings.edit")
+            if actor is None:
+                return
+            store_id = (body.get("storeId") or "").strip() if isinstance(body.get("storeId"), str) else ""
+            device_id = (body.get("deviceId") or "").strip() if isinstance(body.get("deviceId"), str) else ""
+            mode = body.get("mode")
+            if bool(store_id) == bool(device_id) or (mode is not None and mode not in MEDIA_DELIVERY_MODES):
+                self._send_json({"error": "bad_request",
+                                 "detail": "Send one of storeId or deviceId, and mode proxy, redirect or null."},
+                                status=400)
+                return
+            with _STATE_LOCK:
+                part = _media_delivery.setdefault("screens" if device_id else "stores", {})
+                key = device_id or store_id
+                if mode is None:
+                    part.pop(key, None)
+                else:
+                    part[key] = mode
+                text = json.dumps(_media_delivery, indent=2)
+            _atomic_write_text(MEDIA_DELIVERY_JSON, text)
+            _log_activity(
+                kind="settings",
+                text=(f"Video delivery for {'screen' if device_id else 'store'} {key}: "
+                      f"{mode or 'default'}"),
+                icon="edit",
+                who=actor.get("display_name"),
+            )
+            self._send_json({"ok": True, **_media_delivery})
+            return
+
         if path == "/api/library/card-link":
             actor = self._require_perm("prices.edit")
             if actor is None:
@@ -9978,7 +10158,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 and "/" not in seg
                 and drive_client.looks_like_drive_id(seg)
             ):
-                self._serve_media_from_drive(seg, head_only)
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                self._serve_media_from_drive(seg, head_only,
+                                             via_bucket=(query.get("via") or [""])[0] == "bucket")
                 return
 
         path = Path(self.translate_path(self.path))
@@ -10070,8 +10252,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # Race with file deletion. Already sent headers, nothing else to do.
             pass
 
-    def _serve_media_from_drive(self, file_id: str, head_only: bool) -> None:
+    def _serve_media_from_drive(self, file_id: str, head_only: bool, via_bucket: bool = False) -> None:
         """Stream a Drive file out via /media/<file_id>.
+
+        Storage plan step 2 (04/12/2026): when the screen-copies job has a copy
+        of this file (see _copy_for_drive_id), the COPY is streamed from the
+        bucket instead, through the same proxy loop (Range, 32 MB / chunked,
+        416 past EOF all unchanged). With ?via=bucket and public links, the
+        answer is a 302 to the copy in the bucket instead, so the bytes don't
+        pass through this server. If the bucket fails before anything is sent,
+        it falls back to Drive.
 
         Forwards the client's Range header to Drive's alt=media endpoint
         and pipes the response back to the HTTP socket. The drive_client
@@ -10090,10 +10280,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_error(500, "Drive client unavailable")
             return
 
+        copy_rec = _copy_for_drive_id(file_id)
+        if copy_rec and via_bucket and media_copies.links_mode() == "public":
+            self.send_response(302)
+            self.send_header("Location", media_copies.public_url(copy_rec["object"]))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        def _from_drive(rng):
+            return drive_client.stream_file(file_id, range_header=rng)
+
+        stream = _from_drive
         size = 0
         ctype = "video/mp4"
         cached = _library_lookup_by_drive_id(file_id)
-        if cached:
+        if copy_rec:
+            obj = copy_rec["object"]
+            stream = lambda rng: media_copies.stream_object(obj, range_header=rng)  # noqa: E731
+            size = int(copy_rec.get("bytes") or 0)
+        elif cached:
             try:
                 size = int((cached.get("sizeMb") or 0) * 1024 * 1024)
             except Exception:
@@ -10167,9 +10374,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             attempt += 1
             got = 0
             try:
-                for status, start, end, total, chunk in drive_client.stream_file(
-                    file_id, range_header=upstream_range
-                ):
+                for status, start, end, total, chunk in stream(upstream_range):
                     if headers_sent and not got and (
                             status != 206 or start != first + sent
                             or (total and size_known and total != size_known)):
@@ -10251,6 +10456,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     self.send_header("Content-Type", ctype)
                     self.end_headers()
                     return
+                if not headers_sent and stream is not _from_drive:
+                    # The bucket let us down before anything was sent: Drive
+                    # still has the original.
+                    print(f"[/media] screen copy failed for {file_id}: {type(e).__name__}; using Drive", file=sys.stderr)
+                    stream = _from_drive
+                    attempt = 0
+                    try:
+                        size = int(((cached or {}).get("sizeMb") or 0) * 1024 * 1024)
+                    except (TypeError, ValueError):
+                        size = 0
+                    continue
                 if not headers_sent and attempt < 2:
                     print(f"[/media] stream attempt {attempt} failed for {file_id}: {e} — retrying", file=sys.stderr)
                     continue
@@ -10347,6 +10563,9 @@ def main() -> None:
     # gcsfuse write can't stall polls or self-edit/toggle POSTs (which is what
     # made rotation changes fail to stick under load).
     threading.Thread(target=_flush_state_loop, daemon=True).start()
+    # Storage plan step 2: load the screen-copy records now and every 5 min.
+    if _COPY_MAP is not None:
+        _COPY_MAP.start()
     # v0.2.26: starts and ends dated promotions on screen.
     threading.Thread(target=_promo_loop, daemon=True).start()
     # v0.2.27: checks Drive for new files every 10 minutes (was a daily

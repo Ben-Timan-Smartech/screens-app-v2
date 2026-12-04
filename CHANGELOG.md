@@ -30,6 +30,16 @@ Rules:
   already fits is kept exactly as it was; one over 12 Mbps is made lighter.
   A splash takes its slot's shape: a landscape clip put in the portrait slot
   comes out as a padded portrait frame. Server-only; no app update.
+- **Screens can play ready-made copies instead of the Drive originals.** A new
+  background job makes a screen copy of every video in Brand Content with the
+  same settings, into Cloud Storage; Drive keeps the originals untouched. The
+  same video links every screen already has then serve the copy (falling back
+  to Drive when there's no copy yet or the file has changed since), so the
+  448 videos that weren't screen-safe (odd sizes, 4K, stretched pixels, over
+  30 fps, phone formats) stop reaching the screens. Settings > Drive shows how
+  many are ready, and a store can be switched to download straight from
+  storage, which takes the load off the CMS. Off until the bucket and job are
+  set up (jobs/screen_copies/README.md). Server-only; no app update.
 
 ## v0.2.25
 

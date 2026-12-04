@@ -165,7 +165,7 @@ def list_videos_recursive(folder_id: str) -> list[dict]:
                     f"mimeType contains 'image/')"
                 ),
                 fields=(
-                    "nextPageToken, files(id,name,size,mimeType,parents,"
+                    "nextPageToken, files(id,name,size,mimeType,parents,md5Checksum,"
                     # videoMediaMetadata / imageMediaMetadata ride along in the
                     # SAME list response — no extra Drive round-trips / egress.
                     # Drive populates them only after it finishes processing an
@@ -276,7 +276,7 @@ def list_drive_inventory(drive_id: str) -> list[dict]:
                 "mimeType contains 'video/' or "
                 "mimeType contains 'image/')"
             ),
-            fields="nextPageToken, files(id,name,mimeType,parents,size,modifiedTime)",
+            fields="nextPageToken, files(id,name,mimeType,parents,size,modifiedTime,md5Checksum)",
             pageSize=1000,
             pageToken=page_token,
             supportsAllDrives=True,
@@ -378,7 +378,7 @@ def fetch_files_metadata(file_ids: list[str], max_workers: int = 8) -> dict[str,
         try:
             meta = svc.files().get(
                 fileId=fid,
-                fields="id,name,mimeType,parents,size,modifiedTime,trashed",
+                fields="id,name,mimeType,parents,size,modifiedTime,trashed,md5Checksum",
                 supportsAllDrives=True,
             ).execute()
             if meta.get("trashed"):
