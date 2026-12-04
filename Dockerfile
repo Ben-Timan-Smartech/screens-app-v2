@@ -33,8 +33,9 @@
 FROM python:3.11-slim
 
 # curl is convenient for Cloud Run startup probes and ad-hoc debugging.
-# ffmpeg (v0.2.20) compresses splash uploads to 1080p H.264 so legacy boxes
-# can decode them; serve.py skips compression if it's missing.
+# ffmpeg (v0.2.20) compresses video and splash uploads with the shared screen
+# video recipe when the cloud compressor isn't set or fails; without it (and
+# without the cloud compressor) serve.py keeps uploads as they are.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ffmpeg \
     && rm -rf /var/lib/apt/lists/*
@@ -53,6 +54,14 @@ COPY scan-videos.py  /app/scan-videos.py
 COPY drive_client.py /app/drive_client.py
 COPY db.py           /app/db.py
 COPY auth.py         /app/auth.py
+# The shared screen video recipe (uploads are encoded with it) and its
+# vendored copy, used when the cloud compressor's GET /recipe can't be reached.
+# Without these the server won't even import: serve.py imports video_recipe.
+COPY video_recipe.py   /app/video_recipe.py
+COPY video-recipe.json /app/video-recipe.json
+# Storage plan step 2 (04/12/2026): reads the screen-copy records and streams
+# copies from the media bucket. serve.py imports it, so it must ship.
+COPY media_copies.py   /app/media_copies.py
 COPY app/            /app/app/
 COPY brand/          /app/brand/
 # v0.1.92: guided-experience HTML (interactive/<name>.html), served read-only

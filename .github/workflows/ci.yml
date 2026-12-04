@@ -51,6 +51,11 @@ jobs:
           assert got == 'ABC123', f'parser regressed: got {got!r}'
           print('parser OK')
           "
+      - name: Shared video recipe checks
+        # video_recipe.py: build/frame/check logic, the cloud -> server ->
+        # vendored-recipe order, and (when the runner has ffmpeg) real encodes.
+        run: |
+          python -m unittest discover -s tests -v
 
   android-compile:
     runs-on: ubuntu-latest

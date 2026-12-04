@@ -47,6 +47,8 @@ except ImportError:
 # to authenticate first request.
 import db          # noqa: E402  (after drive_client import-guard above)
 import auth        # noqa: E402
+import video_recipe  # noqa: E402  (the shared screen video recipe; stdlib only)
+import media_copies  # noqa: E402  (screen copies in Cloud Storage; stdlib only)
 
 PROJECT = Path(__file__).resolve().parent
 APP_DIR = PROJECT / "app"
@@ -567,6 +569,12 @@ MANUAL_PRICES_JSON = Path(os.environ.get("SCREENS_MANUAL_PRICES_PATH", _state_pa
 PROMOTIONS_JSON = Path(os.environ.get("SCREENS_PROMOTIONS_PATH", _state_path_default("promotions.json")))
 # v0.2.26: videos that show another library video's product card (see _card_links).
 CARD_LINKS_JSON = Path(os.environ.get("SCREENS_CARD_LINKS_PATH", _state_path_default("card_links.json")))
+# Storage plan step 2 (04/12/2026): how each store / screen downloads screen
+# copies. {"stores": {storeId: mode}, "screens": {deviceId: mode}}, mode
+# "proxy" (default: /media streams the copy) or "redirect" (/media answers
+# with a 302 to the copy in the bucket). Written only by an operator.
+MEDIA_DELIVERY_JSON = Path(os.environ.get("SCREENS_MEDIA_DELIVERY_PATH",
+                                          _state_path_default("media_delivery.json")))
 # v0.2.15: what a location is. "retail" (the default, and what every store
 # saved before this had) or "office" — offices have no in-store concept.
 _STORE_KINDS = ("retail", "office")
@@ -639,6 +647,7 @@ _promotions: dict = {"entries": [], "lastActive": []}
 # description, photo, prices and promotions. For a file with no card of its
 # own, such as a CMS upload a Drive re-scan has dropped from the library.
 _card_links: dict[str, dict] = {}
+_media_delivery: dict = {"stores": {}, "screens": {}}
 # v0.1.96: uploaded guided experiences (the vendored interactive/*.html aren't
 # in here — see _list_experiences). {id, name, brand, filename, sizeBytes,
 # uploadedAt, uploadedBy}
@@ -702,23 +711,61 @@ def _fmt_duration(sec: int) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
-# v0.2.20: compress splash uploads before they reach the fleet. Legacy retail
-# boxes can't hardware-decode 4K H.264 and freeze on it (the tm:rw landscape
-# splash did exactly that in Times Square, 2026-07-17), and splashes are the
-# fallback loop on every screen during an event, so a heavy one hurts the
-# whole store. Anything bigger than 1080p, faster than 30 fps, or not H.264
-# yuv420p is re-encoded; anything already fine is re-encoded only if that
-# makes it meaningfully smaller. ffmpeg runs as a niced subprocess on a /tmp
-# scratch copy (never on the gcsfuse mount: faststart seeks back over the
-# file). Any failure keeps the original upload, so compression can never
-# make an upload fail.
+# Uploaded videos and splashes go through the shared screen video recipe before
+# they reach the fleet (video_recipe.py; the same recipe the Brand Asset
+# Manager's cloud compressor and desktop app use, so a video comes out the same
+# wherever it's made). v0.2.20 started this for splashes: legacy retail boxes
+# can't hardware-decode 4K H.264 and froze on it (the tm:rw landscape splash in
+# Times Square, 2026-07-17), and splashes are every screen's fallback loop
+# during an event. The recipe adds the later lesson: the older Allwinner boxes
+# stall on the clip that follows a change of video size (Selfridges H8,
+# 2026-12-03), so every video comes out exactly 1920x1080 (or 1080x1920 for a
+# picture taller than wide), scaled to fit and padded with black. It never
+# crops: cutting black bars off is what made the odd sizes in the first place.
+#
+# Order: an upload that already passes the recipe check is kept untouched; one
+# that is only "not web-optimised" is repacked losslessly; anything else is
+# encoded by the shared cloud compressor when SCREENS_VIDEO_COMPRESSOR_URL and
+# SCREENS_VIDEO_COMPRESSOR_KEY are set, else (or if that fails) by this
+# server's ffmpeg with the same recipe (fetched from the compressor's
+# GET /recipe, or the vendored video-recipe.json). Every result is checked
+# against the recipe and one that fails is not used. ffmpeg runs niced on a
+# /tmp scratch copy (never on the gcsfuse mount: faststart seeks back over the
+# file). Any failure keeps the original upload, so compression can never make
+# an upload fail.
 _FFMPEG = shutil.which("ffmpeg")
 _FFPROBE = shutil.which("ffprobe")
 _COMPRESS_MAX_INPUT_BYTES = 500 * 1024 * 1024
 _COMPRESS_TIMEOUT_SEC = 240
 # One encode at a time. The Events page uploads both orientations at once, and
 # two 4K decodes side by side on the one instance is the memory spike to avoid.
+# The cloud path holds it too, so uploads still finish in the order they came.
 _COMPRESS_LOCK = threading.Lock()
+
+
+def _video_cloud_from_env() -> "video_recipe.CloudCompressor | None":
+    """The shared cloud compressor, when both env vars are set. https only
+    (plain http just for localhost), because every call carries the key."""
+    url = os.environ.get("SCREENS_VIDEO_COMPRESSOR_URL", "").strip()
+    key = os.environ.get("SCREENS_VIDEO_COMPRESSOR_KEY", "").strip()
+    if not (url and key):
+        return None
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" and not (
+        parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1")
+    ):
+        print("[compress] SCREENS_VIDEO_COMPRESSOR_URL must be https; "
+              "not using the cloud compressor", file=sys.stderr)
+        return None
+    return video_recipe.CloudCompressor(url, key)
+
+
+_VIDEO_CLOUD = _video_cloud_from_env()
+_VIDEO_RECIPES = video_recipe.RecipeSource(cloud=_VIDEO_CLOUD)
+print(f"[compress] video uploads: "
+      f"{'cloud compressor ' + _VIDEO_CLOUD.host + ' first, then ' if _VIDEO_CLOUD else ''}"
+      f"{'this server' + chr(39) + 's ffmpeg' if (_FFMPEG and _FFPROBE) else 'no local ffmpeg'}, "
+      f"shared recipe", file=sys.stderr)
 
 
 def _probe_video(path: Path) -> dict | None:
@@ -762,118 +809,29 @@ def _probe_video(path: Path) -> dict | None:
     }
 
 
-def _compress_video_for_fleet(data: bytes, ext: str, on_progress=None) -> tuple[bytes, str, dict]:
+def _compress_video_for_fleet(data: bytes, ext: str, on_progress=None,
+                              orientation: str | None = None) -> tuple[bytes, str, dict]:
     """Returns (bytes, ext, info). `info` always carries `compressed` (bool)
-    plus whatever ffprobe learned (width/height/durationSec) and, when
-    compression was skipped or failed, a plain-words `compressNote`.
-    `on_progress(fraction)` is called as the encode runs (fraction may
-    overshoot 1 slightly when the probed duration is short)."""
+    plus whatever ffprobe learned (width/height/durationSec), `recipeVersion`,
+    `compressedBy` when a new file is used and, when the original is kept, a
+    plain-words `compressNote`. `on_progress(fraction)` is called as the
+    encode runs (coarse stages on the cloud path; may overshoot 1 slightly
+    when the probed duration is short). `orientation` ("landscape"/
+    "portrait") forces the frame: splash uploads pass their slot's, library
+    uploads leave it to the picture."""
     with _COMPRESS_LOCK:
-        return _compress_video_for_fleet_locked(data, ext, on_progress)
+        return _compress_video_for_fleet_locked(data, ext, on_progress, orientation)
 
 
-def _compress_video_for_fleet_locked(data: bytes, ext: str, on_progress=None) -> tuple[bytes, str, dict]:
-    info: dict = {"compressed": False, "originalMb": round(len(data) / 1_000_000.0, 1)}
-    if not (_FFMPEG and _FFPROBE):
-        info["compressNote"] = "ffmpeg isn't installed on the server"
-        return data, ext, info
-    if len(data) > _COMPRESS_MAX_INPUT_BYTES:
-        info["compressNote"] = "file too large to compress on upload"
-        return data, ext, info
-    import subprocess
-    import tempfile
-    work = Path(tempfile.mkdtemp(prefix="compress-"))
-    try:
-        src = work / f"in.{ext}"
-        src.write_bytes(data)
-        probe = _probe_video(src)
-        if probe is None:
-            info["compressNote"] = "couldn't read the video"
-            return data, ext, info
-        w, h = probe["width"], probe["height"]
-        info.update({"width": w, "height": h, "durationSec": round(probe["duration"], 1)})
-        portrait = h > w
-        box_w, box_h = (1080, 1920) if portrait else (1920, 1080)
-        needs_fix = (
-            w > box_w or h > box_h
-            or probe["fps"] > 30.5
-            or probe["codec"] != "h264"
-            or probe["pixFmt"] != "yuv420p"
-        )
-        out = work / "out.mp4"
-        cmd = [
-            # Decoder threads capped too: left alone, ffmpeg starts one frame
-            # thread per host core it can see, each holding 4K frames.
-            _FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-            "-threads", "2", "-i", str(src), "-filter_threads", "1",
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-vf", (f"scale='min(iw,{box_w})':'min(ih,{box_h})'"
-                    ":force_original_aspect_ratio=decrease:force_divisible_by=2"),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-profile:v", "high", "-level:v", "4.1", "-pix_fmt", "yuv420p",
-            "-maxrate", "8M", "-bufsize", "16M",
-            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
-            "-movflags", "+faststart", "-threads", "2",
-        ]
-        if probe["fps"] > 30.5:
-            cmd += ["-r", "30"]
-        # Progress as key=value lines on stdout, so the Events page can show
-        # a real bar (out_time_us against the probed duration).
-        cmd += ["-progress", "pipe:1", "-nostats"]
-        cmd.append(str(out))
-        # Lower priority than the request threads so heartbeats and /api/state
-        # stay responsive while it encodes. `nice` the binary, not preexec_fn,
-        # which isn't safe to use from a threaded server.
-        nice = shutil.which("nice") if os.name == "posix" else None
-        if nice:
-            cmd = [nice, "-n", "10"] + cmd
-        t0 = time.time()
-        if on_progress:
-            on_progress(0.0)
-        dur_us = max(1.0, float(probe["duration"] or 0) * 1_000_000)
-        err_path = work / "ffmpeg.log"
-        killed = threading.Event()
-        with open(err_path, "wb") as err_fh:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_fh)
-            def _kill() -> None:
-                killed.set()
-                proc.kill()
-            timer = threading.Timer(_COMPRESS_TIMEOUT_SEC, _kill)
-            timer.daemon = True
-            timer.start()
-            try:
-                for line in proc.stdout:
-                    key, _, val = line.decode("ascii", "replace").strip().partition("=")
-                    if key == "out_time_us" and on_progress and val.isdigit():
-                        on_progress(int(val) / dur_us)
-                proc.wait()
-            finally:
-                timer.cancel()
-        if killed.is_set():
-            print(f"[compress] ffmpeg timed out after {_COMPRESS_TIMEOUT_SEC}s; keeping original", file=sys.stderr)
-            info["compressNote"] = "compression took too long, kept the original"
-            return data, ext, info
-        if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
-            err = err_path.read_text("utf-8", "replace").strip().splitlines()[-1:] or [""]
-            print(f"[compress] ffmpeg failed ({proc.returncode}): {err[0][:200]}; keeping original", file=sys.stderr)
-            info["compressNote"] = "compression failed, kept the original"
-            return data, ext, info
-        new = out.read_bytes()
-        if not needs_fix and len(new) >= len(data) * 0.9:
-            info["compressNote"] = "already well compressed"
-            return data, ext, info
-        after = _probe_video(out) or {}
-        info.update({
-            "compressed": True,
-            "width":      after.get("width") or w,
-            "height":     after.get("height") or h,
-            "finalMb":    round(len(new) / 1_000_000.0, 1),
-        })
-        print(f"[compress] {w}x{h} {info['originalMb']} MB -> {info['width']}x{info['height']} "
-              f"{info['finalMb']} MB in {time.time() - t0:.0f}s", file=sys.stderr)
-        return new, "mp4", info
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+def _compress_video_for_fleet_locked(data: bytes, ext: str, on_progress=None,
+                                     orientation: str | None = None) -> tuple[bytes, str, dict]:
+    return video_recipe.compress_for_fleet(
+        data, ext,
+        recipes=_VIDEO_RECIPES, cloud=_VIDEO_CLOUD,
+        ffmpeg=_FFMPEG, ffprobe=_FFPROBE, on_progress=on_progress,
+        timeout_sec=_COMPRESS_TIMEOUT_SEC, max_input_bytes=_COMPRESS_MAX_INPUT_BYTES,
+        orientation=orientation,
+    )
 
 
 # v0.2.20: stills can be uploaded too (an event splash can be a poster). They
@@ -1062,8 +1020,13 @@ def _run_upload_job(job_id: str, data: bytes, ext: str, meta: dict) -> None:
     def progress(fraction: float) -> None:
         _set_upload_job(job_id, state="compressing", progress=round(max(0.0, min(0.99, fraction)), 3))
     try:
-        compress = _compress_image_for_fleet if meta["is_image"] else _compress_video_for_fleet
-        out, out_ext, info = compress(data, ext, on_progress=progress)
+        if meta["is_image"]:
+            out, out_ext, info = _compress_image_for_fleet(data, ext, on_progress=progress)
+        else:
+            # An Events splash upload says which slot it's for; a plain
+            # library upload doesn't, and the picture decides the frame.
+            out, out_ext, info = _compress_video_for_fleet(
+                data, ext, on_progress=progress, orientation=meta.get("orientation"))
         _set_upload_job(job_id, state="saving", progress=1.0)
         entry = _store_library_upload(out, out_ext, meta, info)
         _set_upload_job(job_id, state="done", progress=1.0, video=entry, compression=info)
@@ -3114,9 +3077,28 @@ def _library_with_logos() -> tuple[dict, str]:
             })
         out["brands"] = brands_out
 
+    # Screen copies: the size and dimensions a screen actually downloads.
+    copies_tag = ""
+    if _COPY_MAP is not None and isinstance(out.get("videos"), list):
+        copies_tag = f"-c{_COPY_MAP.version}"
+        overlaid = []
+        for v in out["videos"]:
+            did = _drive_id_from_media(v.get("mediaUrl")) if v.get("type", "video") == "video" else None
+            rec = _copy_for_drive_id(did) if did else None
+            if rec:
+                v = {**v, "heavy": None,
+                     "screenCopy": {"method": rec.get("method"), "recipeVersion": rec.get("recipeVersion"),
+                                    "originalMb": v.get("sizeMb")}}
+                if rec.get("bytes"):
+                    v["sizeMb"] = round(rec["bytes"] / (1024 * 1024), 1)
+                if rec.get("width") and rec.get("height"):
+                    v["width"], v["height"] = rec["width"], rec["height"]
+            overlaid.append(v)
+        out["videos"] = overlaid
+
     etag = (
         f'"lib-{int(_LIBRARY_CACHE.get("mtime") or 0)}'
-        f'-{_BRAND_LOGO_CACHE["hash"]}-{_TMRW_VIDEOS_CACHE["hash"]}"'
+        f'-{_BRAND_LOGO_CACHE["hash"]}-{_TMRW_VIDEOS_CACHE["hash"]}{copies_tag}"'
     )
     return out, etag
 
@@ -3140,6 +3122,99 @@ def _media_path(url: str | None) -> str:
         return urllib.parse.unquote(urllib.parse.urlsplit(url or "").path)
     except ValueError:
         return ""
+
+
+# ── Screen copies (storage plan steps 1-2, approved 04/12/2026) ──────────
+# The screen-copies job (jobs/screen_copies/) keeps a recipe-made copy of every
+# Drive video in a Cloud Storage bucket (see media_copies.py). /media/<driveId>
+# serves the copy instead of the Drive original, behind the same link every
+# screen already has, so every app version gets it with no update. Drive stays
+# the fallback: no copy yet, or Drive has a newer version of the file than the
+# copy was made from (library `md5` vs the record's `sourceMd5`).
+_COPY_MAP = media_copies.CopyMap() if media_copies.is_configured() else None
+MEDIA_DELIVERY_MODES = ("proxy", "redirect")
+
+
+def _drive_id_from_media(url: str | None) -> str | None:
+    path = _media_path(url)
+    if not path.startswith("/media/"):
+        return None
+    seg = path[len("/media/"):].strip("/")
+    if not seg or "/" in seg:
+        return None
+    if drive_client is not None and not drive_client.looks_like_drive_id(seg):
+        return None
+    return seg
+
+
+def _copy_for_drive_id(file_id: str | None) -> dict | None:
+    """The screen copy to serve for this Drive file, or None for Drive."""
+    if _COPY_MAP is None or not file_id:
+        return None
+    rec = _COPY_MAP.get(file_id)
+    if not rec or not rec.get("object"):
+        return None
+    md5 = (_library_lookup_by_drive_id(file_id) or {}).get("md5")
+    if md5 and rec.get("sourceMd5") and md5 != rec["sourceMd5"]:
+        return None          # the file changed on Drive since; the job will catch up
+    return rec
+
+
+def _delivery_mode_for(device_id: str | None, store_id: str | None) -> str:
+    """"redirect" or "proxy" for this screen: its own setting, else its store's.
+    Redirect needs public bucket links (SCREENS_MEDIA_LINKS=public)."""
+    if _COPY_MAP is None or media_copies.links_mode() != "public":
+        return "proxy"
+    mode = (_media_delivery.get("screens") or {}).get(device_id) if device_id else None
+    if mode not in MEDIA_DELIVERY_MODES:
+        mode = (_media_delivery.get("stores") or {}).get(store_id) if store_id else None
+    return mode if mode in MEDIA_DELIVERY_MODES else "proxy"
+
+
+def _with_screen_copy(item: dict, mode: str) -> dict:
+    """A playlist item with its screen copy's size and dimensions (the player's
+    decoder guard reads sizeMb). For a "redirect" screen its link gains
+    ?via=bucket, so /media answers with a 302 to the copy. Never the bucket URL
+    itself: the player sends its device token as an Authorization header on
+    every request, which Cloud Storage would refuse; OkHttp drops Authorization
+    when it follows a redirect to another host, and keeps Range."""
+    did = _drive_id_from_media(item.get("url"))
+    rec = _copy_for_drive_id(did) if did else None
+    if not rec:
+        return item
+    out = dict(item)
+    if rec.get("bytes"):
+        out["sizeMb"] = round(rec["bytes"] / (1024 * 1024), 1)
+    if rec.get("width") and rec.get("height"):
+        out["width"], out["height"] = rec["width"], rec["height"]
+    if mode == "redirect":
+        base = (item.get("url") or "").split("#", 1)[0]
+        if "via=bucket" not in base:
+            out["url"] = base + ("&" if "?" in base else "?") + "via=bucket"
+    return out
+
+
+def _screen_copies_status() -> dict:
+    """Counts for Settings > Drive and GET /api/screen-copies/status."""
+    out: dict = {"configured": _COPY_MAP is not None,
+                 "bucket": media_copies.bucket(), "links": media_copies.links_mode()}
+    if _COPY_MAP is None:
+        return out
+    out.update(_COPY_MAP.stats())
+    videos = [v for v in (_load_library().get("videos") or [])
+              if v.get("type", "video") == "video" and (v.get("mediaUrl") or "").startswith("/media/")]
+    with_copy = stale = 0
+    for v in videos:
+        did = _drive_id_from_media(v.get("mediaUrl"))
+        if not did:
+            continue
+        rec = _COPY_MAP.get(did)
+        if rec and _copy_for_drive_id(did):
+            with_copy += 1
+        elif rec:
+            stale += 1
+    out["library"] = {"videos": len(videos), "withCopy": with_copy, "stale": stale}
+    return out
 
 
 # v0.2.26: whether each product photo can actually be loaded by a screen. A
@@ -3702,6 +3777,7 @@ def _load_state_from_disk() -> None:
             (MANUAL_PRICES_JSON, "_manual_prices"),
             (PROMOTIONS_JSON, "_promotions"),
             (CARD_LINKS_JSON, "_card_links"),
+            (MEDIA_DELIVERY_JSON, "_media_delivery"),
         ]:
             if not path.is_file():
                 continue
@@ -3740,6 +3816,9 @@ def _load_state_from_disk() -> None:
                 elif target_name == "_card_links":
                     _card_links.clear()
                     _card_links.update(raw)
+                elif target_name == "_media_delivery":
+                    _media_delivery["stores"] = dict(raw.get("stores") or {})
+                    _media_delivery["screens"] = dict(raw.get("screens") or {})
                 else:
                     _sync_groups = raw
                 print(f"[state] loaded {len(raw)} entries from {path}", file=sys.stderr)
@@ -5871,10 +5950,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
           product     sub-category within the brand (optional)
           durationSec int — caller can pass it if known (optional;
                       defaults to 15 s as a sensible signage loop)
+          compress    "1" to run the shared video recipe first (optional;
+                      the Events splash uploader sets it)
+          orientation "landscape"/"portrait": the splash slot it's for, which
+                      forces the recipe's frame (optional)
 
         Writes the file to UPLOADS_DIR/<safe>.<ext>, appends an entry
-        to library.json, returns the new entry. No transcoding — the
-        uploaded file is what plays back.
+        to library.json, returns the new entry. Without `compress` there's
+        no transcoding: the uploaded file is what plays back.
         """
         # v0.1.86: uploading a single asset is a content-EDIT action, not a
         # Drive-SYNC action. It was gated on "library.sync" (owner/super_admin/
@@ -5931,6 +6014,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Off by default so big library uploads don't tie up the instance.
         want_compress = next((p["data"].decode("utf-8", "replace").strip()
                               for p in parts if p["name"] == "compress"), "") in ("1", "true")
+        # Optional: the splash slot this upload is for ("landscape"/"portrait"),
+        # so compression makes it that frame. Library uploads leave it out.
+        orientation = next((p["data"].decode("utf-8", "replace").strip()
+                            for p in parts if p["name"] == "orientation"), "")
 
         if file_part is None:
             self.send_error(400, "Missing 'file' field"); return
@@ -5943,11 +6030,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # video. Drop them before the encode so it isn't three copies deep.
         del raw, parts, file_part
         self._library_upload_finish(file_bytes, orig_name, part_ctype, brand, title,
-                                    product, duration_raw, want_compress)
+                                    product, duration_raw, want_compress, orientation)
 
     def _library_upload_finish(self, file_bytes: bytes, orig_name: str, part_ctype: str,
                                brand: str, title: str, product: str,
-                               duration_raw: str, want_compress: bool) -> None:
+                               duration_raw: str, want_compress: bool,
+                               orientation: str = "") -> None:
         """Validate one uploaded file and store it (or queue its compress job).
         Shared by the one-request multipart upload and the chunked one."""
         # Light mime sniff — Content-Type from the form is taken as
@@ -5988,6 +6076,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             "duration_sec":   duration_sec,
             "duration_given": bool(duration_raw),
             "is_image":       is_image,
+            # Only used to pick the compression frame; not stored.
+            "orientation":    orientation if orientation in ("landscape", "portrait") else None,
         }
 
         if want_compress:
@@ -6004,7 +6094,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         cap (its front end answers 413 before the request reaches us).
           POST /api/library/upload-chunks/<sid>?index=N   raw bytes of chunk N
           POST /api/library/upload-chunks/<sid>/complete  JSON {size, filename,
-               contentType, brand, title?, product?, durationSec?, compress?}
+               contentType, brand, title?, product?, durationSec?, compress?,
+               orientation?}
         The client picks <sid> (16 hex). Chunks must arrive in order; resending
         the last one is a no-op, so a retried chunk is safe. Complete hands
         the file to the same finish step as a one-request upload."""
@@ -6046,6 +6137,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 str(fields.get("contentType") or "").lower(), brand,
                 str(fields.get("title") or "").strip(), str(fields.get("product") or "").strip(),
                 str(fields.get("durationSec") or "").strip(), bool(fields.get("compress")),
+                str(fields.get("orientation") or "").strip(),
             )
             return
 
@@ -6163,7 +6255,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         file_bytes = file_part["data"]
         del raw, parts, file_part  # see _serve_api_library_upload
-        file_bytes, ext, compress_info = _compress_video_for_fleet(file_bytes, ext)
+        # The slot decides the frame: a landscape clip put in the portrait
+        # slot comes out as a padded portrait frame, same as the screen.
+        file_bytes, ext, compress_info = _compress_video_for_fleet(file_bytes, ext, orientation=orientation)
 
         key_slug = re.sub(r"[^a-zA-Z0-9]+", "_", f"{kind}-{name}").strip("_").lower() or "splash"
         dest_dir = SPLASH_UPLOADS_DIR / key_slug
@@ -6348,6 +6442,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     enriched_items = []
                     skipped_ids = []
                     want_card = bool(s.get("productCard"))
+                    delivery = _delivery_mode_for(screen_id, location.get("storeId"))
                     for it in s["items"]:
                         # An item with no video file would make the player
                         # throw away the whole state (see _playable_item).
@@ -6384,7 +6479,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                             card = _product_card_for(it, city=(location.get("city") or "").upper() or None)
                             if card:
                                 merged.update(card)
-                        enriched_items.append(merged)
+                        enriched_items.append(_with_screen_copy(merged, delivery))
                     if skipped_ids and _UNPLAYABLE_LOGGED.get(screen_id) != s["revision"]:
                         _UNPLAYABLE_LOGGED[screen_id] = s["revision"]
                         print(f"[state] {screen_id}: skipped {len(skipped_ids)} playlist item(s) "
@@ -6546,10 +6641,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         # there's no download gap. Empty list is the
                         # common case (no signed-off events relevant to
                         # this screen); older tablets ignore the field.
-                        "preload":     _preload_items_for_screen(
+                        "preload":     [_with_screen_copy(p, delivery) for p in _preload_items_for_screen(
                             screen_id,
                             (location or {}).get("storeId"),
-                        ),
+                        )],
                         "serverNowMs": int(time.time() * 1000),
                         # Display mode override (v0.1.14). null means
                         # "leave it alone." Non-null is a modeId the
@@ -6828,6 +6923,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 else:
                     out = {"prices": dict(_manual_prices)}
             self._send_json(out)
+            return
+
+        # Storage plan step 1-2 (04/12/2026): how far the screen copies have
+        # got, for Settings > Drive. Signed-in only.
+        if path == "/api/screen-copies/status":
+            if self._current_user() is None:
+                self._send_json({"error": "unauthenticated"}, status=401)
+                return
+            self._send_json(_screen_copies_status())
+            return
+
+        # How each store / screen downloads screen copies (proxy | redirect).
+        if path == "/api/media-delivery":
+            if self._current_user() is None:
+                self._send_json({"error": "unauthenticated"}, status=401)
+                return
+            with _STATE_LOCK:
+                cfg = {"stores": dict(_media_delivery.get("stores") or {}),
+                       "screens": dict(_media_delivery.get("screens") or {})}
+            self._send_json({**cfg, "modes": list(MEDIA_DELIVERY_MODES),
+                             "available": _COPY_MAP is not None and media_copies.links_mode() == "public"})
             return
 
         if path == "/api/library":
@@ -7894,6 +8010,40 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Shows a library video's product card (name, description, photo,
         # prices, promotions) on another video, such as a CMS upload a Drive
         # re-scan has dropped from the library. An empty `from` removes it.
+        # Storage plan step 2: POST /api/media-delivery
+        #   { storeId | deviceId, mode: "proxy" | "redirect" | null }
+        # null clears it (a screen then follows its store; a store, proxy).
+        if path == "/api/media-delivery":
+            actor = self._require_perm("settings.edit")
+            if actor is None:
+                return
+            store_id = (body.get("storeId") or "").strip() if isinstance(body.get("storeId"), str) else ""
+            device_id = (body.get("deviceId") or "").strip() if isinstance(body.get("deviceId"), str) else ""
+            mode = body.get("mode")
+            if bool(store_id) == bool(device_id) or (mode is not None and mode not in MEDIA_DELIVERY_MODES):
+                self._send_json({"error": "bad_request",
+                                 "detail": "Send one of storeId or deviceId, and mode proxy, redirect or null."},
+                                status=400)
+                return
+            with _STATE_LOCK:
+                part = _media_delivery.setdefault("screens" if device_id else "stores", {})
+                key = device_id or store_id
+                if mode is None:
+                    part.pop(key, None)
+                else:
+                    part[key] = mode
+                text = json.dumps(_media_delivery, indent=2)
+            _atomic_write_text(MEDIA_DELIVERY_JSON, text)
+            _log_activity(
+                kind="settings",
+                text=(f"Video delivery for {'screen' if device_id else 'store'} {key}: "
+                      f"{mode or 'default'}"),
+                icon="edit",
+                who=actor.get("display_name"),
+            )
+            self._send_json({"ok": True, **_media_delivery})
+            return
+
         if path == "/api/library/card-link":
             actor = self._require_perm("prices.edit")
             if actor is None:
@@ -10008,7 +10158,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 and "/" not in seg
                 and drive_client.looks_like_drive_id(seg)
             ):
-                self._serve_media_from_drive(seg, head_only)
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                self._serve_media_from_drive(seg, head_only,
+                                             via_bucket=(query.get("via") or [""])[0] == "bucket")
                 return
 
         path = Path(self.translate_path(self.path))
@@ -10100,8 +10252,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # Race with file deletion. Already sent headers, nothing else to do.
             pass
 
-    def _serve_media_from_drive(self, file_id: str, head_only: bool) -> None:
+    def _serve_media_from_drive(self, file_id: str, head_only: bool, via_bucket: bool = False) -> None:
         """Stream a Drive file out via /media/<file_id>.
+
+        Storage plan step 2 (04/12/2026): when the screen-copies job has a copy
+        of this file (see _copy_for_drive_id), the COPY is streamed from the
+        bucket instead, through the same proxy loop (Range, 32 MB / chunked,
+        416 past EOF all unchanged). With ?via=bucket and public links, the
+        answer is a 302 to the copy in the bucket instead, so the bytes don't
+        pass through this server. If the bucket fails before anything is sent,
+        it falls back to Drive.
 
         Forwards the client's Range header to Drive's alt=media endpoint
         and pipes the response back to the HTTP socket. The drive_client
@@ -10120,10 +10280,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_error(500, "Drive client unavailable")
             return
 
+        copy_rec = _copy_for_drive_id(file_id)
+        if copy_rec and via_bucket and media_copies.links_mode() == "public":
+            self.send_response(302)
+            self.send_header("Location", media_copies.public_url(copy_rec["object"]))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        def _from_drive(rng):
+            return drive_client.stream_file(file_id, range_header=rng)
+
+        stream = _from_drive
         size = 0
         ctype = "video/mp4"
         cached = _library_lookup_by_drive_id(file_id)
-        if cached:
+        if copy_rec:
+            obj = copy_rec["object"]
+            stream = lambda rng: media_copies.stream_object(obj, range_header=rng)  # noqa: E731
+            size = int(copy_rec.get("bytes") or 0)
+        elif cached:
             try:
                 size = int((cached.get("sizeMb") or 0) * 1024 * 1024)
             except Exception:
@@ -10197,9 +10374,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             attempt += 1
             got = 0
             try:
-                for status, start, end, total, chunk in drive_client.stream_file(
-                    file_id, range_header=upstream_range
-                ):
+                for status, start, end, total, chunk in stream(upstream_range):
                     if headers_sent and not got and (
                             status != 206 or start != first + sent
                             or (total and size_known and total != size_known)):
@@ -10281,6 +10456,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     self.send_header("Content-Type", ctype)
                     self.end_headers()
                     return
+                if not headers_sent and stream is not _from_drive:
+                    # The bucket let us down before anything was sent: Drive
+                    # still has the original.
+                    print(f"[/media] screen copy failed for {file_id}: {type(e).__name__}; using Drive", file=sys.stderr)
+                    stream = _from_drive
+                    attempt = 0
+                    try:
+                        size = int(((cached or {}).get("sizeMb") or 0) * 1024 * 1024)
+                    except (TypeError, ValueError):
+                        size = 0
+                    continue
                 if not headers_sent and attempt < 2:
                     print(f"[/media] stream attempt {attempt} failed for {file_id}: {e} — retrying", file=sys.stderr)
                     continue
@@ -10377,6 +10563,9 @@ def main() -> None:
     # gcsfuse write can't stall polls or self-edit/toggle POSTs (which is what
     # made rotation changes fail to stick under load).
     threading.Thread(target=_flush_state_loop, daemon=True).start()
+    # Storage plan step 2: load the screen-copy records now and every 5 min.
+    if _COPY_MAP is not None:
+        _COPY_MAP.start()
     # v0.2.26: starts and ends dated promotions on screen.
     threading.Thread(target=_promo_loop, daemon=True).start()
     # v0.2.27: checks Drive for new files every 10 minutes (was a daily

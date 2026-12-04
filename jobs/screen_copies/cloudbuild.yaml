@@ -1,0 +1,20 @@
+# Builds the screen-copies job image. Run by a Cloud Build trigger on pushes to
+# main (see README.md), so the image always comes from origin/main, never from
+# someone's local tree. Tags the image with the commit SHA so the job can be
+# pinned to an exact commit.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - jobs/screen_copies/Dockerfile
+      - -t
+      - europe-west1-docker.pkg.dev/$PROJECT_ID/screens/screen-copies:$COMMIT_SHA
+      - -t
+      - europe-west1-docker.pkg.dev/$PROJECT_ID/screens/screen-copies:latest
+      - .
+images:
+  - europe-west1-docker.pkg.dev/$PROJECT_ID/screens/screen-copies:$COMMIT_SHA
+  - europe-west1-docker.pkg.dev/$PROJECT_ID/screens/screen-copies:latest
+options:
+  logging: CLOUD_LOGGING_ONLY

@@ -18,6 +18,29 @@ Rules:
 
 ---
 
+## v0.2.26
+
+- **Uploaded videos now come out the same shape as every other video.** Videos
+  and splashes uploaded in the CMS are made exactly 1920x1080 (or 1080x1920 for
+  a portrait picture): scaled to fit and padded with black, never cropped.
+  The older Allwinner boxes stall on the video after a change of size, so a
+  square or 720p upload next to a full-size clip could freeze a screen for
+  minutes each loop. They use the same settings as the Brand Asset Manager,
+  through its shared cloud compressor once that's switched on. An upload that
+  already fits is kept exactly as it was; one over 12 Mbps is made lighter.
+  A splash takes its slot's shape: a landscape clip put in the portrait slot
+  comes out as a padded portrait frame. Server-only; no app update.
+- **Screens can play ready-made copies instead of the Drive originals.** A new
+  background job makes a screen copy of every video in Brand Content with the
+  same settings, into Cloud Storage; Drive keeps the originals untouched. The
+  same video links every screen already has then serve the copy (falling back
+  to Drive when there's no copy yet or the file has changed since), so the
+  448 videos that weren't screen-safe (odd sizes, 4K, stretched pixels, over
+  30 fps, phone formats) stop reaching the screens. Settings > Drive shows how
+  many are ready, and a store can be switched to download straight from
+  storage, which takes the load off the CMS. Off until the bucket and job are
+  set up (jobs/screen_copies/README.md). Server-only; no app update.
+
 ## v0.2.25
 
 - **Sync groups no longer switch themselves off.** Every server restart used to
