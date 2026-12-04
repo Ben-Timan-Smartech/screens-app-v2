@@ -440,9 +440,22 @@ def _release_hold_reason(params: dict, user_agent: str, client_ip: str, version:
 # The address people type on a tablet to get the player: the shortest route to
 # the download page. Tablet keyboards are slow and often capitalise the first
 # letter, so /d (any case) is the one we print; /download and /install still
-# work. Host comes from SCREENS_PUBLIC_URL so a test server prints its own.
+# work. The host printed is SCREENS_SHORT_HOST when set (e.g.
+# s.smartechworld.com, a second Cloud Run domain mapping onto this service),
+# else the host from SCREENS_PUBLIC_URL, so a test server prints its own.
 DOWNLOAD_SHORT_PATH = "/d"
 _DOWNLOAD_PAGE_PATHS = ("/d", "/download", "/install")
+# The only routes the short host serves: the public, sign-in-free install page
+# and APK downloads (matched in any case). Everything else is sent to the main
+# host, where Google sign-in and the session cookie work.
+_SHORT_HOST_PATHS = _DOWNLOAD_PAGE_PATHS + ("/apk", "/apk/legacy", "/apk/modern")
+
+
+def _short_host() -> str:
+    """SCREENS_SHORT_HOST without scheme, path or port, lower-cased; "" when
+    unset. Read on each call so a test can change it."""
+    raw = (os.environ.get("SCREENS_SHORT_HOST") or "").strip().lower()
+    return re.sub(r"^https?://", "", raw).split("/", 1)[0].split(":", 1)[0]
 
 
 def _public_host(host_header: str = "") -> str:
@@ -454,8 +467,9 @@ def _public_host(host_header: str = "") -> str:
 
 def _download_short_address(host_header: str = "") -> str:
     """The download address to print for people to type, e.g.
+    "s.smartechworld.com/d" (SCREENS_SHORT_HOST) or, when that's unset,
     "screens.smartechworld.com/d"."""
-    return _public_host(host_header) + DOWNLOAD_SHORT_PATH
+    return (_short_host() or _public_host(host_header)) + DOWNLOAD_SHORT_PATH
 
 
 def _held_back_release(info: dict, reason: str, identified: bool, client_ip: str) -> dict:
@@ -5584,7 +5598,34 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # ── /media/ gets range support; /api/ goes to JSON handlers ──
 
+    def _short_host_redirect(self) -> bool:
+        """On SCREENS_SHORT_HOST only the public download routes are served
+        (GET/HEAD of /d, /download, /install, /apk, /apk/legacy, /apk/modern,
+        any case). Anything else goes to the same path and query on the main
+        host from SCREENS_PUBLIC_URL, because Google sign-in and the session
+        cookie only work there: 301 for GET/HEAD, 308 for other methods so
+        the method and body survive. True when the request was answered."""
+        short = _short_host()
+        if not short:
+            return False
+        host = (self.headers.get("Host") or "").strip().lower().split(":", 1)[0]
+        if host != short:
+            return False
+        path = self.path.split("?", 1)[0].rstrip("/").lower()
+        if self.command in ("GET", "HEAD") and path in _SHORT_HOST_PATHS:
+            return False
+        m_main = re.match(r"^(https?://[^/]+)", (auth.PUBLIC_URL or "").strip())
+        if not m_main or _public_host() == short:
+            return False          # nowhere else to send it: serve as normal
+        self.send_response(301 if self.command in ("GET", "HEAD") else 308)
+        self.send_header("Location", m_main.group(1) + (self.path if self.path.startswith("/") else "/"))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def do_GET(self) -> None:
+        if self._short_host_redirect():
+            return
         if self.path.startswith("/api/"):
             self._serve_api_get()
             return
@@ -5632,6 +5673,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_HEAD(self) -> None:
+        if self._short_host_redirect():
+            return
         if (self.path.startswith("/media/")
                 or self.path.startswith("/splash/")
                 or self.path.startswith("/uploaded/")):
@@ -5640,6 +5683,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().do_HEAD()
 
     def do_POST(self) -> None:
+        if self._short_host_redirect():
+            return
         # v0.1.20: multipart upload bypasses _serve_api_post because that
         # path eagerly reads the whole body as JSON. Routed here as the
         # only multipart endpoint so we don't have to teach the JSON
@@ -5663,12 +5708,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_error(405)
 
     def do_PATCH(self) -> None:
+        if self._short_host_redirect():
+            return
         if self.path.startswith("/api/"):
             self._serve_api_patch()
             return
         self.send_error(405)
 
     def do_DELETE(self) -> None:
+        if self._short_host_redirect():
+            return
         if self.path.startswith("/api/"):
             self._serve_api_delete()
             return
@@ -6386,6 +6435,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 who = (params.get("deviceId") or ["a pre-0.2.22 player"])[0]
                 print(f"[release] held back v{public_info.get('versionName')} from {who}: {hold}", file=sys.stderr)
                 public_info = _held_back_release(public_info, hold, bool(params.get("deviceId")), self._client_ip())
+            # The short install address to print, e.g. "s.smartechworld.com/d".
+            # The player keeps the last one it saw for when it can't reach us.
+            public_info["downloadAddress"] = _download_short_address(self.headers.get("Host") or "")
             self._send_json(public_info)
             return
 

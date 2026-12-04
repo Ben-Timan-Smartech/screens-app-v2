@@ -27,14 +27,52 @@ import auth   # noqa: E402
 import serve  # noqa: E402
 
 OWNER = {"id": "u1", "display_name": "Tester", "role": "owner", "status": "active"}
+SHORT = "s.smartechworld.com"
+
+
+class ShortHostEnv:
+    """Set (or clear) SCREENS_SHORT_HOST for one test, then put it back."""
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        self.saved = os.environ.get("SCREENS_SHORT_HOST")
+        if self.value is None:
+            os.environ.pop("SCREENS_SHORT_HOST", None)
+        else:
+            os.environ["SCREENS_SHORT_HOST"] = self.value
+
+    def __exit__(self, *exc):
+        if self.saved is None:
+            os.environ.pop("SCREENS_SHORT_HOST", None)
+        else:
+            os.environ["SCREENS_SHORT_HOST"] = self.saved
 
 
 class ShortDownloadAddress(unittest.TestCase):
     def setUp(self):
         self._saved = auth.PUBLIC_URL
+        self._env = ShortHostEnv(None)
+        self._env.__enter__()
 
     def tearDown(self):
         auth.PUBLIC_URL = self._saved
+        self._env.__exit__()
+
+    def test_short_host_wins_when_set(self):
+        auth.PUBLIC_URL = "https://screens.smartechworld.com"
+        with ShortHostEnv(SHORT):
+            self.assertEqual(serve._download_short_address("anything"), "s.smartechworld.com/d")
+
+    def test_short_host_is_normalised(self):
+        with ShortHostEnv("https://S.SmartechWorld.com:443/"):
+            self.assertEqual(serve._download_short_address(), "s.smartechworld.com/d")
+
+    def test_held_back_message_uses_the_short_host(self):
+        with ShortHostEnv(SHORT):
+            held = serve._held_back_release({"versionName": "0.2.99", "versionCode": 299},
+                                            "test", identified=False, client_ip="203.0.113.9")
+        self.assertIn("s.smartechworld.com/d ", held["versionName"])
 
     def test_uses_the_public_url_host(self):
         auth.PUBLIC_URL = "https://screens.smartechworld.com"
@@ -181,6 +219,61 @@ class Server(unittest.TestCase):
                 self.assertIn(colour, tokens)
                 self.assertIn(colour, html)
         self.assertIn("localStorage.getItem('screens.dark')", html)   # same theme switch as the CMS
+
+
+    # ── The short host serves downloads only ──
+
+    def test_short_host_serves_the_download_routes(self):
+        with ShortHostEnv(SHORT):
+            for path in ("/d", "/D", "/Download", "/install"):
+                with self.subTest(path=path):
+                    r, body = self._req("GET", path, headers={"Host": SHORT})
+                    self.assertEqual(r.status, 200)
+                    self.assertIn(b"s.smartechworld.com/d</strong>", body)
+            r, body = self._req("GET", "/Apk/Legacy", headers={"Host": "S.SmartechWorld.com:443"})
+            self.assertEqual((r.status, body), (200, b"apk:legacy"))
+
+    def test_short_host_sends_everything_else_to_the_main_host(self):
+        with ShortHostEnv(SHORT):
+            for method, path, status in (
+                ("GET", "/setup/ABC234?x=1", 301),
+                ("GET", "/", 301),
+                ("GET", "/api/auth/me", 301),
+                ("HEAD", "/setup", 301),
+                ("HEAD", "/d/extra", 301),
+                ("POST", "/api/setup/ABC234", 308),
+            ):
+                with self.subTest(method=method, path=path):
+                    r, _ = self._req(method, path, body={} if method == "POST" else None,
+                                     headers={"Host": SHORT + ":443"})
+                    self.assertEqual(r.status, status)
+                    self.assertEqual(r.getheader("Location"), "https://screens.smartechworld.com" + path)
+
+    def test_main_host_is_unaffected(self):
+        with ShortHostEnv(SHORT):
+            r, body = self._req("GET", "/setup", headers={"Host": "screens.smartechworld.com"})
+            self.assertEqual(r.status, 200)
+            self.assertIn(b"Set up a screen", body)
+
+    def test_no_short_host_means_no_redirects(self):
+        with ShortHostEnv(None):
+            r, _ = self._req("GET", "/setup", headers={"Host": SHORT})
+            self.assertEqual(r.status, 200)
+
+    def test_release_check_carries_the_address_to_print(self):
+        with ShortHostEnv(None):
+            r, body = self._req("GET", "/api/release/latest?deviceId=dev-x&trigger=manual")
+            self.assertEqual(json.loads(body)["downloadAddress"], "screens.smartechworld.com/d")
+        with ShortHostEnv(SHORT):
+            r, body = self._req("GET", "/api/release/latest?deviceId=dev-x&trigger=manual")
+            self.assertEqual(json.loads(body)["downloadAddress"], "s.smartechworld.com/d")
+            r, body = self._req("GET", "/d")
+            self.assertIn(b"type <strong>s.smartechworld.com/d</strong>", body)
+            code = self._new_code("dev-short")
+            r, body = self._req("GET", f"/setup/{code}")
+            blob = json.loads(re.search(r'<script id="d" type="application/json">(.*?)</script>',
+                                        body.decode("utf-8")).group(1))
+            self.assertEqual(blob["downloadAddress"], "s.smartechworld.com/d")
 
 
 if __name__ == "__main__":
