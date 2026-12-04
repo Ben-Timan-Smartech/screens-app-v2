@@ -801,23 +801,28 @@ def _probe_video(path: Path) -> dict | None:
     }
 
 
-def _compress_video_for_fleet(data: bytes, ext: str, on_progress=None) -> tuple[bytes, str, dict]:
+def _compress_video_for_fleet(data: bytes, ext: str, on_progress=None,
+                              orientation: str | None = None) -> tuple[bytes, str, dict]:
     """Returns (bytes, ext, info). `info` always carries `compressed` (bool)
     plus whatever ffprobe learned (width/height/durationSec), `recipeVersion`,
     `compressedBy` when a new file is used and, when the original is kept, a
     plain-words `compressNote`. `on_progress(fraction)` is called as the
     encode runs (coarse stages on the cloud path; may overshoot 1 slightly
-    when the probed duration is short)."""
+    when the probed duration is short). `orientation` ("landscape"/
+    "portrait") forces the frame: splash uploads pass their slot's, library
+    uploads leave it to the picture."""
     with _COMPRESS_LOCK:
-        return _compress_video_for_fleet_locked(data, ext, on_progress)
+        return _compress_video_for_fleet_locked(data, ext, on_progress, orientation)
 
 
-def _compress_video_for_fleet_locked(data: bytes, ext: str, on_progress=None) -> tuple[bytes, str, dict]:
+def _compress_video_for_fleet_locked(data: bytes, ext: str, on_progress=None,
+                                     orientation: str | None = None) -> tuple[bytes, str, dict]:
     return video_recipe.compress_for_fleet(
         data, ext,
         recipes=_VIDEO_RECIPES, cloud=_VIDEO_CLOUD,
         ffmpeg=_FFMPEG, ffprobe=_FFPROBE, on_progress=on_progress,
         timeout_sec=_COMPRESS_TIMEOUT_SEC, max_input_bytes=_COMPRESS_MAX_INPUT_BYTES,
+        orientation=orientation,
     )
 
 
@@ -1007,8 +1012,13 @@ def _run_upload_job(job_id: str, data: bytes, ext: str, meta: dict) -> None:
     def progress(fraction: float) -> None:
         _set_upload_job(job_id, state="compressing", progress=round(max(0.0, min(0.99, fraction)), 3))
     try:
-        compress = _compress_image_for_fleet if meta["is_image"] else _compress_video_for_fleet
-        out, out_ext, info = compress(data, ext, on_progress=progress)
+        if meta["is_image"]:
+            out, out_ext, info = _compress_image_for_fleet(data, ext, on_progress=progress)
+        else:
+            # An Events splash upload says which slot it's for; a plain
+            # library upload doesn't, and the picture decides the frame.
+            out, out_ext, info = _compress_video_for_fleet(
+                data, ext, on_progress=progress, orientation=meta.get("orientation"))
         _set_upload_job(job_id, state="saving", progress=1.0)
         entry = _store_library_upload(out, out_ext, meta, info)
         _set_upload_job(job_id, state="done", progress=1.0, video=entry, compression=info)
@@ -5816,10 +5826,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
           product     sub-category within the brand (optional)
           durationSec int — caller can pass it if known (optional;
                       defaults to 15 s as a sensible signage loop)
+          compress    "1" to run the shared video recipe first (optional;
+                      the Events splash uploader sets it)
+          orientation "landscape"/"portrait": the splash slot it's for, which
+                      forces the recipe's frame (optional)
 
         Writes the file to UPLOADS_DIR/<safe>.<ext>, appends an entry
-        to library.json, returns the new entry. No transcoding — the
-        uploaded file is what plays back.
+        to library.json, returns the new entry. Without `compress` there's
+        no transcoding: the uploaded file is what plays back.
         """
         # v0.1.86: uploading a single asset is a content-EDIT action, not a
         # Drive-SYNC action. It was gated on "library.sync" (owner/super_admin/
@@ -5876,6 +5890,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Off by default so big library uploads don't tie up the instance.
         want_compress = next((p["data"].decode("utf-8", "replace").strip()
                               for p in parts if p["name"] == "compress"), "") in ("1", "true")
+        # Optional: the splash slot this upload is for ("landscape"/"portrait"),
+        # so compression makes it that frame. Library uploads leave it out.
+        orientation = next((p["data"].decode("utf-8", "replace").strip()
+                            for p in parts if p["name"] == "orientation"), "")
 
         if file_part is None:
             self.send_error(400, "Missing 'file' field"); return
@@ -5888,11 +5906,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # video. Drop them before the encode so it isn't three copies deep.
         del raw, parts, file_part
         self._library_upload_finish(file_bytes, orig_name, part_ctype, brand, title,
-                                    product, duration_raw, want_compress)
+                                    product, duration_raw, want_compress, orientation)
 
     def _library_upload_finish(self, file_bytes: bytes, orig_name: str, part_ctype: str,
                                brand: str, title: str, product: str,
-                               duration_raw: str, want_compress: bool) -> None:
+                               duration_raw: str, want_compress: bool,
+                               orientation: str = "") -> None:
         """Validate one uploaded file and store it (or queue its compress job).
         Shared by the one-request multipart upload and the chunked one."""
         # Light mime sniff — Content-Type from the form is taken as
@@ -5933,6 +5952,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             "duration_sec":   duration_sec,
             "duration_given": bool(duration_raw),
             "is_image":       is_image,
+            # Only used to pick the compression frame; not stored.
+            "orientation":    orientation if orientation in ("landscape", "portrait") else None,
         }
 
         if want_compress:
@@ -5949,7 +5970,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         cap (its front end answers 413 before the request reaches us).
           POST /api/library/upload-chunks/<sid>?index=N   raw bytes of chunk N
           POST /api/library/upload-chunks/<sid>/complete  JSON {size, filename,
-               contentType, brand, title?, product?, durationSec?, compress?}
+               contentType, brand, title?, product?, durationSec?, compress?,
+               orientation?}
         The client picks <sid> (16 hex). Chunks must arrive in order; resending
         the last one is a no-op, so a retried chunk is safe. Complete hands
         the file to the same finish step as a one-request upload."""
@@ -5991,6 +6013,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 str(fields.get("contentType") or "").lower(), brand,
                 str(fields.get("title") or "").strip(), str(fields.get("product") or "").strip(),
                 str(fields.get("durationSec") or "").strip(), bool(fields.get("compress")),
+                str(fields.get("orientation") or "").strip(),
             )
             return
 
@@ -6108,7 +6131,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         file_bytes = file_part["data"]
         del raw, parts, file_part  # see _serve_api_library_upload
-        file_bytes, ext, compress_info = _compress_video_for_fleet(file_bytes, ext)
+        # The slot decides the frame: a landscape clip put in the portrait
+        # slot comes out as a padded portrait frame, same as the screen.
+        file_bytes, ext, compress_info = _compress_video_for_fleet(file_bytes, ext, orientation=orientation)
 
         key_slug = re.sub(r"[^a-zA-Z0-9]+", "_", f"{kind}-{name}").strip("_").lower() or "splash"
         dest_dir = SPLASH_UPLOADS_DIR / key_slug

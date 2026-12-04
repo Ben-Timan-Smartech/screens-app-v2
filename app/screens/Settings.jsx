@@ -513,11 +513,14 @@ const SplashesTab = () => {
       fd.append('file', file);
       const res = await fetch('/api/splashes/upload', { method: 'POST', body: fd });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      // v0.2.20: the server compresses splashes to 1080p; say so when it did.
+      // The server runs the shared screen video recipe on splashes; say what
+      // it did. A lossless repack only moved the index, so no sizes.
       const c = (await res.json().catch(() => ({}))).compression || {};
-      showToast(c.compressed
-        ? `${name} ${orientation} splash uploaded, compressed ${c.originalMb} → ${c.finalMb} MB`
-        : `${name} ${orientation} splash uploaded`, 'ok');
+      showToast(c.compressedBy === 'repack'
+        ? `${name} ${orientation} splash uploaded, repacked so it starts faster (no change in quality)`
+        : c.compressed
+          ? `${name} ${orientation} splash uploaded, compressed ${c.originalMb} → ${c.finalMb} MB`
+          : `${name} ${orientation} splash uploaded`, 'ok');
       refresh();
     } catch (e) {
       showToast(`Upload failed: ${e.message}`, 'err');

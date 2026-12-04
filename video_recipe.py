@@ -18,7 +18,10 @@ Where the recipe comes from, in order:
      Brand Asset Manager repo (server/video-service/video-recipe.json).
 
 How an upload is compressed (compress_for_fleet):
-  - it already passes the recipe's check: kept exactly as uploaded;
+  - the frame follows the picture (taller than wide = portrait), unless the
+    caller forces an orientation: a splash upload passes its slot's;
+  - it already passes the recipe's check (size, format, frame rate, the
+    average-bitrate cap): kept exactly as uploaded;
   - only "not web-optimised": repacked losslessly (moov to the front);
   - otherwise the cloud compressor encodes it; if that's not configured or
     fails, this server's ffmpeg runs the same recipe;
@@ -190,21 +193,38 @@ def probe(path, ffprobe: str = "ffprobe") -> dict | None:
         return None
     rot = _rotation(s)
     dw, dh = (h, w) if abs(rot) % 180 == 90 else (w, h)
+    fmt = info.get("format") or {}
     try:
-        duration = float((info.get("format") or {}).get("duration") or 0)
+        duration = float(fmt.get("duration") or 0)
     except ValueError:
         duration = 0.0
+    # Average bitrate of the whole file (format), else of the video stream.
+    kbps = 0
+    for raw in (fmt.get("bit_rate"), s.get("bit_rate")):
+        try:
+            kbps = round(int(raw) / 1000)
+        except (TypeError, ValueError):
+            continue
+        if kbps:
+            break
     return {
         "codec": s.get("codec_name"), "profile": s.get("profile"), "level": s.get("level") or 0,
         "pixFmt": s.get("pix_fmt"), "width": w, "height": h, "displayWidth": dw, "displayHeight": dh,
         "sar": s.get("sample_aspect_ratio") or "1:1", "fps": _fps(s), "rotation": rot,
-        "duration": duration,
+        "duration": duration, "kbps": kbps,
     }
 
 
-def frame_for(facts: dict, recipe: dict) -> tuple[int, int]:
+ORIENTATIONS = ("landscape", "portrait")
+
+
+def frame_for(facts: dict, recipe: dict, orientation: str | None = None) -> tuple[int, int]:
     """The portrait frame when the displayed picture is taller than wide (with
-    non-square pixels taken into account), else the landscape frame."""
+    non-square pixels taken into account), else the landscape frame.
+    `orientation` ("landscape"/"portrait") forces it, e.g. for a splash slot."""
+    if orientation in ORIENTATIONS:
+        w, h = recipe["frames"][orientation]
+        return int(w), int(h)
     num, _, den = str(facts.get("sar") or "1:1").partition(":")
     try:
         par = float(num) / float(den) if float(num) and float(den) else 1.0
@@ -229,8 +249,24 @@ def build_args(src, dst, recipe: dict, frame: tuple[int, int],
             + args + [*output_opts, str(dst)])
 
 
-def problems_for(facts: dict | None, path, recipe: dict) -> list[str]:
-    """What stops this file meeting the recipe. Empty list = it passes."""
+def encode(src, dst, recipe: dict, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
+           orientation: str | None = None) -> tuple[int, int]:
+    """Plain encode with the recipe (no checks, no fallbacks): the same
+    semantics as the reference recipe.py. Returns the frame used."""
+    facts = probe(src, ffprobe)
+    if facts is None:
+        raise RuntimeError("couldn't read the video")
+    frame = frame_for(facts, recipe, orientation)
+    res = subprocess.run([ffmpeg] + build_args(src, dst, recipe, frame), capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or b"").decode("utf-8", "replace").strip()[-300:])
+    return frame
+
+
+def problems_for(facts: dict | None, path, recipe: dict, orientation: str | None = None) -> list[str]:
+    """What stops this file meeting the recipe. Empty list = it passes. With
+    `orientation` forced, the file must also be that frame (a landscape clip
+    in a portrait splash slot gets re-made as a portrait frame)."""
     if facts is None:
         return ["unreadable"]
     c = recipe["check"]
@@ -243,10 +279,15 @@ def problems_for(facts: dict | None, path, recipe: dict) -> list[str]:
         problems.append(f"profile {facts['profile']}")
     if facts["codec"] == "h264" and c.get("maxLevel") and facts["level"] > c["maxLevel"]:
         problems.append(f"level {facts['level'] / 10:.1f}")
+    if c.get("maxKbps") and (facts.get("kbps") or 0) > c["maxKbps"]:
+        problems.append(f"bitrate {facts['kbps'] / 1000:.1f} Mbps")
     if c.get("maxFps") and facts["fps"] > c["maxFps"]:
         problems.append(f"{facts['fps']:.3g} fps")
-    if [facts["displayWidth"], facts["displayHeight"]] not in [list(s) for s in c["sizes"]]:
-        problems.append(f"size {facts['displayWidth']}x{facts['displayHeight']}")
+    size = [facts["displayWidth"], facts["displayHeight"]]
+    if size not in [list(s) for s in c["sizes"]]:
+        problems.append(f"size {size[0]}x{size[1]}")
+    elif orientation in ORIENTATIONS and size != list(recipe["frames"][orientation]):
+        problems.append(f"size {size[0]}x{size[1]}, not the {orientation} frame")
     if c.get("squarePixels") and facts["sar"] not in ("1:1", "0:1", "N/A"):
         problems.append(f"non-square pixels {facts['sar']}")
     if c.get("noRotation") and facts["rotation"]:
@@ -258,8 +299,8 @@ def problems_for(facts: dict | None, path, recipe: dict) -> list[str]:
     return problems
 
 
-def check(path, recipe: dict, ffprobe: str = "ffprobe") -> list[str]:
-    return problems_for(probe(path, ffprobe), path, recipe)
+def check(path, recipe: dict, ffprobe: str = "ffprobe", orientation: str | None = None) -> list[str]:
+    return problems_for(probe(path, ffprobe), path, recipe, orientation)
 
 
 # --- the shared cloud compressor (Brand Asset Manager, tmrw-video) -------------
@@ -313,7 +354,10 @@ class CloudCompressor:
     def recipe(self) -> dict:
         return self._call("GET", "/recipe", timeout=15)
 
-    def encode_bytes(self, data: bytes, ext: str, on_stage=None) -> tuple[bytes, dict]:
+    def encode_bytes(self, data: bytes, ext: str, on_stage=None,
+                     orientation: str | None = None) -> tuple[bytes, dict]:
+        """`orientation` ("landscape"/"portrait") forces the frame (a splash
+        slot); left out, the compressor picks it from the picture."""
         stage = on_stage or (lambda _f: None)
         up = self._call("POST", "/upload-url", {"fileName": f"upload.{ext or 'mp4'}"})
         upload_url, object_name = up.get("uploadUrl"), up.get("objectName")
@@ -324,8 +368,10 @@ class CloudCompressor:
         with self._urlopen(put, timeout=self._transfer_timeout) as resp:
             resp.read()
         stage(0.3)
-        meta = self._call("POST", "/encode", {"objectName": object_name},
-                          timeout=self._encode_timeout)
+        body = {"objectName": object_name}
+        if orientation in ORIENTATIONS:
+            body["orientation"] = orientation
+        meta = self._call("POST", "/encode", body, timeout=self._encode_timeout)
         if meta.get("problems"):
             raise CloudError("its result failed the recipe check: " + ", ".join(map(str, meta["problems"]))[:160])
         download_url = meta.get("downloadUrl")
@@ -386,12 +432,14 @@ def _run_ffmpeg(cmd: list[str], timeout_sec: float, duration: float, on_progress
 def compress_for_fleet(data: bytes, ext: str, *, recipes: RecipeSource, cloud: CloudCompressor | None = None,
                        ffmpeg: str | None = None, ffprobe: str | None = None, on_progress=None,
                        timeout_sec: float = 240, max_input_bytes: int = 500 * 1024 * 1024,
-                       log=None) -> tuple[bytes, str, dict]:
+                       log=None, orientation: str | None = None) -> tuple[bytes, str, dict]:
     """Returns (bytes, ext, info). `info` always carries `compressed` (bool) and
     `originalMb`, plus width/height/durationSec when known, `finalMb` when a new
     file is used, `recipeVersion`, `compressedBy` ("cloud", "server" or
     "repack") and, when the original is kept, a plain-words `compressNote`.
-    Any failure keeps the original upload."""
+    `orientation` ("landscape"/"portrait") forces the frame, for a splash slot;
+    left out, the picture decides. Any failure keeps the original upload."""
+    orientation = orientation if orientation in ORIENTATIONS else None
     say = log or (lambda m: print(m, file=sys.stderr))
     progress = on_progress or (lambda _f: None)
     info: dict = {"compressed": False, "originalMb": round(len(data) / 1_000_000.0, 1)}
@@ -422,7 +470,7 @@ def compress_for_fleet(data: bytes, ext: str, *, recipes: RecipeSource, cloud: C
                 return data, ext, info
             info.update({"width": facts["displayWidth"], "height": facts["displayHeight"],
                          "durationSec": round(facts["duration"], 1)})
-            problems = problems_for(facts, src, recipe)
+            problems = problems_for(facts, src, recipe, orientation)
             if not problems:
                 info["compressNote"] = "already fits the screens"
                 return data, ext, info
@@ -435,7 +483,7 @@ def compress_for_fleet(data: bytes, ext: str, *, recipes: RecipeSource, cloud: C
                      "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-sn", "-dn",
                      "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(out)],
                     timeout_sec, facts["duration"], progress)
-                if ok and out.is_file() and not check(out, recipe, ffprobe):
+                if ok and out.is_file() and not check(out, recipe, ffprobe, orientation):
                     new = out.read_bytes()
                     info.update({"compressed": True, "compressedBy": "repack",
                                  "finalMb": round(len(new) / 1_000_000.0, 1)})
@@ -446,11 +494,11 @@ def compress_for_fleet(data: bytes, ext: str, *, recipes: RecipeSource, cloud: C
         if cloud is not None:
             try:
                 progress(0.05)
-                new, meta = cloud.encode_bytes(data, ext, on_stage=progress)
+                new, meta = cloud.encode_bytes(data, ext, on_stage=progress, orientation=orientation)
                 if ffprobe:
                     got = work / "cloud.mp4"
                     got.write_bytes(new)
-                    bad = check(got, recipe, ffprobe)
+                    bad = check(got, recipe, ffprobe, orientation)
                     if bad:
                         raise CloudError("its result failed this server's check: " + ", ".join(bad))
                 info.update({
@@ -473,7 +521,7 @@ def compress_for_fleet(data: bytes, ext: str, *, recipes: RecipeSource, cloud: C
             info["compressNote"] = "the cloud compressor failed, kept the original"
             return data, ext, info
 
-        frame = frame_for(facts, recipe)
+        frame = frame_for(facts, recipe, orientation)
         out = work / "out.mp4"
         cmd = [ffmpeg] + build_args(
             src, out, recipe, frame,
@@ -495,7 +543,7 @@ def compress_for_fleet(data: bytes, ext: str, *, recipes: RecipeSource, cloud: C
         if not out.is_file() or out.stat().st_size == 0:
             info["compressNote"] = "compression failed, kept the original"
             return data, ext, info
-        bad = check(out, recipe, ffprobe)
+        bad = check(out, recipe, ffprobe, orientation)
         if bad:
             say(f"[compress] result failed the recipe check ({', '.join(bad)}); keeping original")
             info["compressNote"] = "the compressed file didn't meet the screen recipe, kept the original"

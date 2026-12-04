@@ -27,7 +27,9 @@ Rules:
   square or 720p upload next to a full-size clip could freeze a screen for
   minutes each loop. They use the same settings as the Brand Asset Manager,
   through its shared cloud compressor once that's switched on. An upload that
-  already fits is kept exactly as it was. Server-only; no app update.
+  already fits is kept exactly as it was; one over 10 Mbps is made lighter.
+  A splash takes its slot's shape: a landscape clip put in the portrait slot
+  comes out as a padded portrait frame. Server-only; no app update.
 
 ## v0.2.25
 

@@ -759,15 +759,17 @@ const refreshStoresFromServer = async () => {
 // Uses XMLHttpRequest because fetch() doesn't expose upload progress
 // events. Cancellable via the returned `abort` function for users
 // who change their mind mid-upload of a big file.
-// compress: true asks the server to re-encode to 1080p H.264 first (splashes;
-// a still is resized instead). The server then answers 202 with a jobId and
-// compresses in the background; we poll it, reporting `onCompress(0..1)`,
+// compress: true asks the server to run the shared screen video recipe first
+// (splashes; a still is resized instead). orientation ('landscape'/'portrait')
+// is the splash slot it's for, which forces the recipe's frame. The server
+// then answers 202 with a jobId and compresses in the background; we poll it,
+// reporting `onCompress(0..1)`,
 // and resolve with the same { video, compression } a plain upload returns.
-const uploadVideo = ({ file, brand, title, product, durationSec, compress, onProgress, onCompress }) => {
+const uploadVideo = ({ file, brand, title, product, durationSec, compress, orientation, onProgress, onCompress }) => {
   // Cloud Run refuses any single request over 32 MiB (its own 413 page), so
   // anything near that goes up in 8 MiB pieces instead.
   if (file.size > UPLOAD_CHUNK_THRESHOLD) {
-    return uploadInChunks({ file, brand, title, product, durationSec, compress, onProgress, onCompress });
+    return uploadInChunks({ file, brand, title, product, durationSec, compress, orientation, onProgress, onCompress });
   }
   const form = new FormData();
   form.append('file', file);
@@ -776,6 +778,7 @@ const uploadVideo = ({ file, brand, title, product, durationSec, compress, onPro
   if (product) form.append('product', product);
   if (durationSec != null) form.append('durationSec', String(durationSec));
   if (compress) form.append('compress', '1');
+  if (orientation) form.append('orientation', orientation);
 
   const xhr = new XMLHttpRequest();
   const promise = new Promise((resolve, reject) => {
@@ -810,7 +813,7 @@ const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 // Chunked upload (POST /api/library/upload-chunks/<id>?index=N, then
 // /complete). Same promise shape as uploadVideo, including .abort(). Each
 // piece is retried a few times so one dropped request doesn't sink the file.
-const uploadInChunks = ({ file, brand, title, product, durationSec, compress, onProgress, onCompress }) => {
+const uploadInChunks = ({ file, brand, title, product, durationSec, compress, orientation, onProgress, onCompress }) => {
   const sid = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
   const ctrl = new AbortController();
   const base = `/api/library/upload-chunks/${sid}`;
@@ -856,7 +859,8 @@ const uploadInChunks = ({ file, brand, title, product, durationSec, compress, on
       method: 'POST', credentials: 'include', signal: ctrl.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ size: file.size, filename: file.name, contentType: file.type,
-                             brand, title, product, durationSec, compress: !!compress }),
+                             brand, title, product, durationSec, compress: !!compress,
+                             orientation: orientation || undefined }),
     });
     if (!r.ok) throw new Error(`Upload failed: ${await reason(r)}`);
     const body = await r.json();

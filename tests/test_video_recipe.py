@@ -26,7 +26,7 @@ def facts(**over):
     """A 1920x1080 H.264 clip that passes, with fields overridden."""
     f = {"codec": "h264", "profile": "Main", "level": 40, "pixFmt": "yuv420p",
          "width": 1920, "height": 1080, "displayWidth": 1920, "displayHeight": 1080,
-         "sar": "1:1", "fps": 25.0, "rotation": 0, "duration": 10.0}
+         "sar": "1:1", "fps": 25.0, "rotation": 0, "duration": 10.0, "kbps": 4000}
     f.update(over)
     if "width" in over or "height" in over or "rotation" in over:
         turned = abs(f["rotation"]) % 180 == 90
@@ -44,6 +44,11 @@ def mp4_boxes(path, kinds):
 class RecipeFile(unittest.TestCase):
     def test_vendored_recipe_is_usable(self):
         self.assertTrue(vr.valid_recipe(RECIPE))
+        self.assertGreaterEqual(RECIPE["version"], 2)
+        self.assertEqual(RECIPE["check"]["maxKbps"], 10000)
+        vf = RECIPE["ffmpegArgs"][RECIPE["ffmpegArgs"].index("-vf") + 1]
+        # v2: square the pixels before fitting, so anamorphic isn't squashed.
+        self.assertLess(vf.index("setsar=1"), vf.index("force_original_aspect_ratio"))
         self.assertEqual(RECIPE["frames"]["landscape"], [1920, 1080])
         self.assertEqual(RECIPE["frames"]["portrait"], [1080, 1920])
 
@@ -81,6 +86,14 @@ class FrameFor(unittest.TestCase):
     def test_landscape_and_portrait(self):
         self.assertEqual(vr.frame_for(facts(), RECIPE), (1920, 1080))
         self.assertEqual(vr.frame_for(facts(width=1080, height=1350), RECIPE), (1080, 1920))
+
+    def test_orientation_can_be_forced(self):
+        # A splash slot decides: a landscape clip for the portrait slot.
+        self.assertEqual(vr.frame_for(facts(), RECIPE, "portrait"), (1080, 1920))
+        self.assertEqual(vr.frame_for(facts(width=1080, height=1920), RECIPE, "landscape"), (1920, 1080))
+        # Anything else means "let the picture decide".
+        self.assertEqual(vr.frame_for(facts(width=1080, height=1920), RECIPE, "sideways"), (1080, 1920))
+        self.assertEqual(vr.frame_for(facts(width=1080, height=1920), RECIPE, None), (1080, 1920))
 
     def test_square_goes_landscape(self):
         self.assertEqual(vr.frame_for(facts(width=1080, height=1080), RECIPE), (1920, 1080))
@@ -123,10 +136,22 @@ class Check(unittest.TestCase):
             "60 fps": facts(fps=60.0),
             "non-square pixels 4:3": facts(sar="4:3"),
             "rotation flag 90": facts(width=1080, height=1920, rotation=90),
+            "bitrate 12.0 Mbps": facts(kbps=12000),
         }
         for expected, f in cases.items():
             with self.subTest(expected):
                 self.assertIn(expected, vr.problems_for(f, self.good, RECIPE))
+
+    def test_bitrate_cap(self):
+        self.assertEqual(vr.problems_for(facts(kbps=10000), self.good, RECIPE), [])
+        self.assertEqual(vr.problems_for(facts(kbps=10001), self.good, RECIPE), ["bitrate 10.0 Mbps"])
+        self.assertEqual(vr.problems_for(facts(kbps=0), self.good, RECIPE), [])  # unknown: not held against it
+
+    def test_forced_orientation_must_match(self):
+        self.assertEqual(vr.problems_for(facts(), self.good, RECIPE, "portrait"),
+                         ["size 1920x1080, not the portrait frame"])
+        self.assertEqual(vr.problems_for(facts(), self.good, RECIPE, "landscape"), [])
+        self.assertEqual(vr.problems_for(facts(width=1080, height=1920), self.good, RECIPE, "portrait"), [])
 
     def test_moov_after_mdat_is_not_web_optimised(self):
         late = self.dir / "late.mp4"
@@ -143,6 +168,7 @@ class FakeCloud:
         self._result, self._encode_error = encode_result, encode_error
         self.recipe_calls = 0
         self.encode_calls = 0
+        self.orientations = []
         self.host = "compressor.test"
 
     def recipe(self):
@@ -151,8 +177,9 @@ class FakeCloud:
             raise self._recipe_error
         return self._recipe
 
-    def encode_bytes(self, data, ext, on_stage=None):
+    def encode_bytes(self, data, ext, on_stage=None, orientation=None):
         self.encode_calls += 1
+        self.orientations.append(orientation)
         if self._encode_error:
             raise self._encode_error
         return self._result
@@ -205,14 +232,14 @@ class CompressOrder(unittest.TestCase):
     """Which path compress_for_fleet takes, with probe/check/ffmpeg faked."""
 
     def run_it(self, *, source_problems, cloud=None, local_ok=True, local_result_problems=(),
-               cloud_result_problems=(), ffmpeg="ffmpeg", ffprobe="ffprobe"):
-        calls = {"ffmpeg": 0}
+               cloud_result_problems=(), ffmpeg="ffmpeg", ffprobe="ffprobe", orientation=None):
+        calls = {"ffmpeg": 0, "cmds": []}
         checks = []
 
-        def fake_problems_for(f, path, recipe):
+        def fake_problems_for(f, path, recipe, orient=None):
             return list(source_problems)
 
-        def fake_check(path, recipe, ffprobe_bin="ffprobe"):
+        def fake_check(path, recipe, ffprobe_bin="ffprobe", orient=None):
             checks.append(Path(path).name)
             if Path(path).name == "cloud.mp4":
                 return list(cloud_result_problems)
@@ -220,6 +247,7 @@ class CompressOrder(unittest.TestCase):
 
         def fake_run(cmd, timeout, duration, progress):
             calls["ffmpeg"] += 1
+            calls["cmds"].append(cmd)
             Path(cmd[-1]).write_bytes(b"LOCAL")
             return (True, "") if local_ok else (False, "ffmpeg failed (1): boom")
 
@@ -229,7 +257,8 @@ class CompressOrder(unittest.TestCase):
              mock.patch.object(vr, "check", side_effect=fake_check), \
              mock.patch.object(vr, "_run_ffmpeg", side_effect=fake_run):
             out = vr.compress_for_fleet(b"ORIGINAL", "mov", recipes=vr.RecipeSource(), cloud=cloud,
-                                        ffmpeg=ffmpeg, ffprobe=ffprobe, log=logs.append)
+                                        ffmpeg=ffmpeg, ffprobe=ffprobe, log=logs.append,
+                                        orientation=orientation)
         return out, calls, logs
 
     def test_a_file_that_passes_is_kept_untouched(self):
@@ -280,6 +309,24 @@ class CompressOrder(unittest.TestCase):
         self.assertEqual(data, b"ORIGINAL")
         self.assertEqual(info["compressNote"], "compression failed, kept the original")
 
+    def test_splash_orientation_reaches_cloud_and_local(self):
+        cloud = FakeCloud(encode_result=(b"CLOUD", {}))
+        self.run_it(source_problems=["size 1920x1080, not the portrait frame"], cloud=cloud,
+                    orientation="portrait")
+        self.assertEqual(cloud.orientations, ["portrait"])
+        _, calls, _ = self.run_it(source_problems=["size 1920x1080, not the portrait frame"],
+                                  orientation="portrait")
+        vf = calls["cmds"][0][calls["cmds"][0].index("-vf") + 1]
+        self.assertIn("pad=1080:1920:", vf)
+
+    def test_library_uploads_leave_orientation_to_the_picture(self):
+        cloud = FakeCloud(encode_result=(b"CLOUD", {}))
+        self.run_it(source_problems=["size 1080x1080"], cloud=cloud)
+        self.assertEqual(cloud.orientations, [None])
+        _, calls, _ = self.run_it(source_problems=["size 1080x1080"])
+        vf = calls["cmds"][0][calls["cmds"][0].index("-vf") + 1]
+        self.assertIn("pad=1920:1080:", vf)  # the faked probe says 1080x1080: landscape
+
     def test_no_cloud_and_no_ffmpeg(self):
         data, ext, info = vr.compress_for_fleet(b"X", "mp4", recipes=vr.RecipeSource())
         self.assertEqual((data, info["compressNote"]), (b"X", "ffmpeg isn't installed on the server"))
@@ -297,6 +344,7 @@ class CloudClient(unittest.TestCase):
 
     def test_round_trip(self):
         seen = []
+        bodies = []
 
         class Resp:
             def __init__(self, body):
@@ -318,7 +366,7 @@ class CloudClient(unittest.TestCase):
             if req.full_url == "https://up.example/signed":
                 return Resp(b"")
             if req.full_url.endswith("/encode"):
-                self.assertEqual(json.loads(req.data), {"objectName": "o/1"})
+                bodies.append(json.loads(req.data))
                 return Resp(json.dumps({"downloadUrl": "https://down.example/signed", "bytes": 3,
                                         "width": 1920, "height": 1080, "recipeVersion": 1,
                                         "problems": []}).encode())
@@ -336,6 +384,9 @@ class CloudClient(unittest.TestCase):
         self.assertEqual(seen[2][2], "KEY")
         self.assertIsNone(seen[3][2])
         self.assertEqual(c.host, "compressor.example")
+        self.assertEqual(bodies[-1], {"objectName": "o/1"})
+        c.encode_bytes(b"IN", "mov", orientation="portrait")
+        self.assertEqual(bodies[-1], {"objectName": "o/1", "orientation": "portrait"})
 
     def test_cut_off_download_is_an_error(self):
         class Resp:
@@ -376,9 +427,63 @@ class RealFfmpeg(unittest.TestCase):
                         "-t", "2", *extra, "-c:v", "libx264", "-pix_fmt", "yuv420p", str(p)], check=True)
         return p.read_bytes()
 
-    def compress(self, data, ext="mp4"):
+    def compress(self, data, ext="mp4", orientation=None):
         return vr.compress_for_fleet(data, ext, recipes=vr.RecipeSource(), ffmpeg=FFMPEG,
-                                     ffprobe=FFPROBE, log=lambda m: None)
+                                     ffprobe=FFPROBE, log=lambda m: None, orientation=orientation)
+
+    def picture_box(self, data):
+        """Where the picture sits inside the frame, from ffmpeg's cropdetect:
+        (w, h, x, y). A full frame is (1920, 1080, 0, 0)."""
+        p = self.dir / "box.mp4"
+        p.write_bytes(data)
+        res = subprocess.run([FFMPEG, "-hide_banner", "-i", str(p), "-frames:v", "5",
+                              "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"],
+                             capture_output=True)
+        lines = [ln for ln in res.stderr.decode("utf-8", "replace").splitlines() if "crop=" in ln]
+        w, h, x, y = lines[-1].rsplit("crop=", 1)[1].split()[0].split(":")
+        return int(w), int(h), int(x), int(y)
+
+    def test_anamorphic_fills_the_frame(self):
+        # 1440x1080 with 4:3 pixels is a 16:9 picture: it must fill 1920x1080,
+        # not come out squashed to 1440 wide with bars (the v1 recipe did that).
+        data = self.make("ana.mp4", "1440x1080", extra=("-vf", "setsar=4/3"))
+        out, _, info = self.compress(data)
+        self.assertEqual((info["width"], info["height"]), (1920, 1080))
+        self.assertEqual(self.picture_box(out), (1920, 1080, 0, 0))
+        # The plain encode() helper gives the same.
+        dst = self.dir / "ana_enc.mp4"
+        self.assertEqual(vr.encode(self.dir / "ana.mp4", dst, RECIPE, FFMPEG, FFPROBE), (1920, 1080))
+        self.assertEqual(self.picture_box(dst.read_bytes()), (1920, 1080, 0, 0))
+
+    def test_a_heavy_file_is_re_encoded(self):
+        # Fits the screens in every way except its 20 Mbps average (constant
+        # bitrate, padded), so only the bitrate cap sends it to the encoder.
+        data = self.make("heavy.mp4", "1920x1080", extra=(
+            "-b:v", "20M", "-minrate", "20M", "-maxrate", "20M", "-bufsize", "20M",
+            "-x264-params", "nal-hrd=cbr", "-profile:v", "high", "-level:v", "4.1",
+            "-preset", "ultrafast", "-movflags", "+faststart"))
+        src = self.dir / "heavy.mp4"
+        before = vr.check(src, RECIPE, FFPROBE)
+        self.assertEqual(len(before), 1, before)
+        self.assertTrue(before[0].startswith("bitrate "), before)
+        out, _, info = self.compress(data)
+        self.assertEqual(info.get("compressedBy"), "server")
+        got = self.dir / "light.mp4"
+        got.write_bytes(out)
+        self.assertLessEqual(vr.probe(got, FFPROBE)["kbps"], RECIPE["check"]["maxKbps"])
+        self.assertEqual(vr.check(got, RECIPE, FFPROBE), [])
+
+    def test_forced_portrait_pads_a_landscape_clip(self):
+        # Passes as landscape, but it's for the portrait splash slot.
+        data = self.make("land.mp4", "1920x1080", extra=("-movflags", "+faststart"))
+        out, _, info = self.compress(data, orientation="portrait")
+        self.assertEqual((info["width"], info["height"]), (1080, 1920))
+        got = self.dir / "port.mp4"
+        got.write_bytes(out)
+        self.assertEqual(vr.check(got, RECIPE, FFPROBE, "portrait"), [])
+        w, h, x, y = self.picture_box(out)
+        self.assertEqual((w, x), (1080, 0))
+        self.assertLess(h, 700)  # a 16:9 band across the middle of the tall frame
 
     def test_square_comes_out_padded_to_1920x1080(self):
         out, ext, info = self.compress(self.make("sq.mp4", "1080x1080"))

@@ -242,7 +242,7 @@ const DetailRail = ({ event, onClose, onAction, onEdit, onChanged }) => {
     step('upload', 0);
     try {
       const res = await uploadVideo({
-        file, brand: 'events', compress: true,
+        file, brand: 'events', compress: true, orientation,
         title: `${event.name} · ${orientation} splash`,
         onProgress: (f) => step('upload', f),
         onCompress: (f, state) => step(state === 'queued' ? 'queued' : state === 'saving' || state === 'done' ? 'saving' : 'compress', f),
@@ -251,9 +251,11 @@ const DetailRail = ({ event, onClose, onAction, onEdit, onChanged }) => {
       await setSplash(orientation, res.video);
       const c = res.compression || {};
       const label = orientation === 'portrait' ? 'Portrait' : 'Landscape';
-      showToast(c.compressed
-        ? `${label} splash ${res.video.type === 'image' ? 'resized' : 'compressed'} ${c.originalMb} → ${c.finalMb} MB`
-        : `${label} splash uploaded${c.compressNote ? ` (${c.compressNote})` : ''}`, 'ok');
+      showToast(c.compressedBy === 'repack'
+        ? `${label} splash uploaded, repacked so it starts faster (no change in quality)`
+        : c.compressed
+          ? `${label} splash ${res.video.type === 'image' ? 'resized' : 'compressed'} ${c.originalMb} → ${c.finalMb} MB`
+          : `${label} splash uploaded${c.compressNote ? ` (${c.compressNote})` : ''}`, 'ok');
     } catch (e) {
       showToast(e.message || 'Upload failed', 'err');
     } finally {
