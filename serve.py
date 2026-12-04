@@ -437,6 +437,41 @@ def _release_hold_reason(params: dict, user_agent: str, client_ip: str, version:
     return None
 
 
+# The address people type on a tablet to get the player: the shortest route to
+# the download page. Tablet keyboards are slow and often capitalise the first
+# letter, so /d (any case) is the one we print; /download and /install still
+# work. The host printed is SCREENS_SHORT_HOST when set (e.g.
+# s.smartechworld.com, a second Cloud Run domain mapping onto this service),
+# else the host from SCREENS_PUBLIC_URL, so a test server prints its own.
+DOWNLOAD_SHORT_PATH = "/d"
+_DOWNLOAD_PAGE_PATHS = ("/d", "/download", "/install")
+# The only routes the short host serves: the public, sign-in-free install page
+# and APK downloads (matched in any case). Everything else is sent to the main
+# host, where Google sign-in and the session cookie work.
+_SHORT_HOST_PATHS = _DOWNLOAD_PAGE_PATHS + ("/apk", "/apk/legacy", "/apk/modern")
+
+
+def _short_host() -> str:
+    """SCREENS_SHORT_HOST without scheme, path or port, lower-cased; "" when
+    unset. Read on each call so a test can change it."""
+    raw = (os.environ.get("SCREENS_SHORT_HOST") or "").strip().lower()
+    return re.sub(r"^https?://", "", raw).split("/", 1)[0].split(":", 1)[0]
+
+
+def _public_host(host_header: str = "") -> str:
+    """Host people type, e.g. "screens.smartechworld.com" (no scheme)."""
+    url = (auth.PUBLIC_URL or "").strip()
+    host = re.sub(r"^https?://", "", url).split("/", 1)[0] if url else ""
+    return host or (host_header or "").strip() or "screens.smartechworld.com"
+
+
+def _download_short_address(host_header: str = "") -> str:
+    """The download address to print for people to type, e.g.
+    "s.smartechworld.com/d" (SCREENS_SHORT_HOST) or, when that's unset,
+    "screens.smartechworld.com/d"."""
+    return (_short_host() or _public_host(host_header)) + DOWNLOAD_SHORT_PATH
+
+
 def _held_back_release(info: dict, reason: str, identified: bool, client_ip: str) -> dict:
     """What a held-back player is told."""
     held = {
@@ -459,7 +494,7 @@ def _held_back_release(info: dict, reason: str, identified: bool, client_ip: str
     held["versionName"] = f"{info.get('versionName')} is available. " + (
         "Press Check for updates again now to install it. The first press"
         if _second_press_works(seen, now) else
-        "Install it from screens.smartechworld.com/download or press Update on this screen in the CMS. This button")
+        f"Install it from {_download_short_address()} or press Update on this screen in the CMS. This button")
     return held
 
 # MEDIA_DIR / SPLASH_DIR are overridable via environment so the same code
@@ -4867,6 +4902,7 @@ def _setup_info(code: str) -> dict | None:
     last = s.get("lastHeartbeat") or 0
     return {
         "code":      code,
+        "deviceId":  device_id,     # so the phone page can open the screen in the CMS
         "status":    "done" if entry.get("location") else "waiting",
         "expiresIn": int(entry["expiresAt"] - now),
         "doneBy":    entry.get("doneBy"),
@@ -5562,7 +5598,34 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # ── /media/ gets range support; /api/ goes to JSON handlers ──
 
+    def _short_host_redirect(self) -> bool:
+        """On SCREENS_SHORT_HOST only the public download routes are served
+        (GET/HEAD of /d, /download, /install, /apk, /apk/legacy, /apk/modern,
+        any case). Anything else goes to the same path and query on the main
+        host from SCREENS_PUBLIC_URL, because Google sign-in and the session
+        cookie only work there: 301 for GET/HEAD, 308 for other methods so
+        the method and body survive. True when the request was answered."""
+        short = _short_host()
+        if not short:
+            return False
+        host = (self.headers.get("Host") or "").strip().lower().split(":", 1)[0]
+        if host != short:
+            return False
+        path = self.path.split("?", 1)[0].rstrip("/").lower()
+        if self.command in ("GET", "HEAD") and path in _SHORT_HOST_PATHS:
+            return False
+        m_main = re.match(r"^(https?://[^/]+)", (auth.PUBLIC_URL or "").strip())
+        if not m_main or _public_host() == short:
+            return False          # nowhere else to send it: serve as normal
+        self.send_response(301 if self.command in ("GET", "HEAD") else 308)
+        self.send_header("Location", m_main.group(1) + (self.path if self.path.startswith("/") else "/"))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def do_GET(self) -> None:
+        if self._short_host_redirect():
+            return
         if self.path.startswith("/api/"):
             self._serve_api_get()
             return
@@ -5584,18 +5647,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # videos), so this must not sit behind a CMS session.
         if raw_path.startswith("/interactive/"):
             self._serve_interactive(raw_path); return
-        if raw_path == "/apk":
+        # Matched in any case: tablet keyboards often capitalise the first
+        # letter ("/D", "/Apk"), and these are typed by hand.
+        low_path = raw_path.lower()
+        if low_path == "/apk":
             self._serve_release_download("modern"); return
-        if raw_path == "/apk/legacy":
+        if low_path == "/apk/legacy":
             self._serve_release_download("legacy"); return
-        if raw_path == "/apk/modern":
+        if low_path == "/apk/modern":
             self._serve_release_download("modern"); return
         # Public, no-sign-in landing page for installing / re-installing the
         # player APK. The point: hand someone (or a tablet's own browser) a
-        # single URL — screens.smartechworld.com/download — where they pick
+        # single short URL — screens.smartechworld.com/d — where they pick
         # modern vs legacy, see the current version, and can re-tap to
-        # re-trigger a download when the in-app updater stalls.
-        if raw_path in ("/download", "/install"):
+        # re-trigger a download when the in-app updater stalls. /download
+        # and /install are kept for links already out there.
+        if low_path in _DOWNLOAD_PAGE_PATHS:
             self._serve_download_page(); return
         # Phone setup: the QR on a new tablet's setup screen points here. A
         # few KB of plain HTML with its data inline (see _serve_setup_page),
@@ -5606,6 +5673,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_HEAD(self) -> None:
+        if self._short_host_redirect():
+            return
         if (self.path.startswith("/media/")
                 or self.path.startswith("/splash/")
                 or self.path.startswith("/uploaded/")):
@@ -5614,6 +5683,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().do_HEAD()
 
     def do_POST(self) -> None:
+        if self._short_host_redirect():
+            return
         # v0.1.20: multipart upload bypasses _serve_api_post because that
         # path eagerly reads the whole body as JSON. Routed here as the
         # only multipart endpoint so we don't have to teach the JSON
@@ -5637,12 +5708,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_error(405)
 
     def do_PATCH(self) -> None:
+        if self._short_host_redirect():
+            return
         if self.path.startswith("/api/"):
             self._serve_api_patch()
             return
         self.send_error(405)
 
     def do_DELETE(self) -> None:
+        if self._short_host_redirect():
+            return
         if self.path.startswith("/api/"):
             self._serve_api_delete()
             return
@@ -6360,6 +6435,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 who = (params.get("deviceId") or ["a pre-0.2.22 player"])[0]
                 print(f"[release] held back v{public_info.get('versionName')} from {who}: {hold}", file=sys.stderr)
                 public_info = _held_back_release(public_info, hold, bool(params.get("deviceId")), self._client_ip())
+            # The short install address to print, e.g. "s.smartechworld.com/d".
+            # The player keeps the last one it saw for when it can't reach us.
+            public_info["downloadAddress"] = _download_short_address(self.headers.get("Host") or "")
             self._send_json(public_info)
             return
 
@@ -7424,7 +7502,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 tone="ok",
                 target=device_id,
             )
-            self._send_json({"ok": True, "name": name})
+            # deviceId + storeId let the phone page go straight to the
+            # screen's page in the CMS (#/screens/<storeId>/<deviceId>).
+            self._send_json({"ok": True, "name": name, "deviceId": device_id,
+                             "storeId": loc.get("storeId") or ""})
             return
 
         if path == "/api/screens/register":
@@ -9783,6 +9864,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             "info":           None,
             "taxonomy":       None,
             "error":          None,
+            "downloadAddress": _download_short_address(self.headers.get("Host") or ""),
         }
         if can and code:
             info = _setup_info(code)
@@ -9884,6 +9966,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             "Version lookup is temporarily unavailable — the download buttons "
             "below still fetch the latest build."
         )
+        short_addr = html.escape(_download_short_address(self.headers.get("Host") or ""))
         notes_link = (
             f'<a class="notes" href="{html.escape(release_url)}" target="_blank" '
             f'rel="noopener noreferrer">Release notes ↗</a>'
@@ -9936,6 +10019,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
   .help li {{ margin-bottom: 4px; }}
   .notes {{ display: inline-block; margin-top: 14px; font-size: 13px; color: #7aa2f7; text-decoration: none; }}
   .foot {{ margin-top: 28px; font-size: 11.5px; color: #5a5a62; text-align: center; }}
+  .short {{ font-size: 13px; color: #9a9aa2; margin: -14px 0 22px; }}
+  .short strong {{ color: #fafafa; font-weight: 600; font-family: ui-monospace, Menlo, Consolas, monospace; }}
 </style>
 </head>
 <body>
@@ -9943,6 +10028,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     <div class="kicker">Smartech Screens</div>
     <h1>Install the player</h1>
     <p class="ver">{ver_line}</p>
+    <p class="short">To open this page on another screen, type <strong>{short_addr}</strong></p>
     <p class="detect">{detect_line}</p>
     {modern_btn}
     {legacy_btn}
