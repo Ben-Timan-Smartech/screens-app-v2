@@ -18,6 +18,16 @@ Rules:
 
 ---
 
+## v0.2.27
+
+- **The CMS is quick again with screen copies switched on.** Since screen
+  copies went live on 04/12, the CMS opened the video library file once for
+  every video each time the library loaded, and once or twice for every video
+  on each screen's playlist check. On the live server each look is slow, so the
+  CMS ran flat out and every page and screen check queued for about 10 seconds.
+  It now looks at the file at most every 2 seconds. Changes made in the CMS
+  still show straight away. (Server only, no app update.)
+
 ## v0.2.26
 
 - **Uploaded videos now come out the same shape as every other video.** Videos
