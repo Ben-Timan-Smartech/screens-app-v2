@@ -4594,12 +4594,26 @@ def _compute_playback(items: list, group_id: str, current_revision: int, now: fl
 # Also indexed by Drive file ID so /media/<id> can answer size/mimetype
 # requests without a redundant Drive API call (Drive throttles those
 # aggressively when tablets + CMS all stream concurrently after a scan).
-_LIBRARY_CACHE: dict = {"mtime": 0.0, "data": None, "by_drive_id": None}
+_LIBRARY_CACHE: dict = {"mtime": 0.0, "data": None, "by_drive_id": None, "checkedAt": 0.0}
+
+# How often to look at library.json for a newer version. On Cloud Run /data is
+# a gcsfuse mount, where one look costs about 0.1 ms of the CMS's single CPU.
+# Callers look videos up one at a time: /api/library once per video (screen
+# copies, 04/12/2026) and /api/state once or twice per playlist item, so looking
+# at the file on every call cost 3,148 looks per library request and pinned the
+# CPU at 100%. Our own writes reset "mtime" to 0, which forces a look, so an
+# edit still shows at once; this only delays a change made by something else.
+_LIBRARY_RECHECK_SECS = 2.0
 
 
 def _load_library() -> dict:
     """Cached library read. Re-loads only when the file's mtime bumps,
-    and rebuilds the drive-id → entry index alongside the videos list."""
+    and rebuilds the drive-id → entry index alongside the videos list.
+    Looks at the file at most every _LIBRARY_RECHECK_SECS."""
+    now = time.monotonic()
+    if (_LIBRARY_CACHE["data"] is not None and _LIBRARY_CACHE["mtime"]
+            and now - _LIBRARY_CACHE.get("checkedAt", 0.0) < _LIBRARY_RECHECK_SECS):
+        return _LIBRARY_CACHE["data"]
     if not LIBRARY_JSON.is_file():
         return {"brands": [], "videos": []}
     mtime = LIBRARY_JSON.stat().st_mtime
@@ -4623,6 +4637,7 @@ def _load_library() -> dict:
         _LIBRARY_CACHE["data"] = data
         _LIBRARY_CACHE["by_drive_id"] = index
         _LIBRARY_CACHE["mtime"] = mtime
+    _LIBRARY_CACHE["checkedAt"] = now
     return _LIBRARY_CACHE["data"]
 
 
