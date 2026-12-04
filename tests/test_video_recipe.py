@@ -44,8 +44,11 @@ def mp4_boxes(path, kinds):
 class RecipeFile(unittest.TestCase):
     def test_vendored_recipe_is_usable(self):
         self.assertTrue(vr.valid_recipe(RECIPE))
-        self.assertGreaterEqual(RECIPE["version"], 2)
-        self.assertEqual(RECIPE["check"]["maxKbps"], 10000)
+        self.assertGreaterEqual(RECIPE["version"], 3)
+        self.assertEqual(RECIPE["check"]["maxKbps"], 12000)
+        args = RECIPE["ffmpegArgs"]
+        # v3: an 8M buffer, so a short busy clip can't burst past the cap.
+        self.assertEqual(args[args.index("-bufsize") + 1], "8M")
         vf = RECIPE["ffmpegArgs"][RECIPE["ffmpegArgs"].index("-vf") + 1]
         # v2: square the pixels before fitting, so anamorphic isn't squashed.
         self.assertLess(vf.index("setsar=1"), vf.index("force_original_aspect_ratio"))
@@ -136,15 +139,17 @@ class Check(unittest.TestCase):
             "60 fps": facts(fps=60.0),
             "non-square pixels 4:3": facts(sar="4:3"),
             "rotation flag 90": facts(width=1080, height=1920, rotation=90),
-            "bitrate 12.0 Mbps": facts(kbps=12000),
+            "bitrate 15.0 Mbps": facts(kbps=15000),
         }
         for expected, f in cases.items():
             with self.subTest(expected):
                 self.assertIn(expected, vr.problems_for(f, self.good, RECIPE))
 
     def test_bitrate_cap(self):
-        self.assertEqual(vr.problems_for(facts(kbps=10000), self.good, RECIPE), [])
-        self.assertEqual(vr.problems_for(facts(kbps=10001), self.good, RECIPE), ["bitrate 10.0 Mbps"])
+        cap = RECIPE["check"]["maxKbps"]
+        self.assertEqual(vr.problems_for(facts(kbps=cap), self.good, RECIPE), [])
+        self.assertEqual(vr.problems_for(facts(kbps=cap + 1), self.good, RECIPE),
+                         [f"bitrate {(cap + 1) / 1000:.1f} Mbps"])
         self.assertEqual(vr.problems_for(facts(kbps=0), self.good, RECIPE), [])  # unknown: not held against it
 
     def test_forced_orientation_must_match(self):
@@ -472,6 +477,24 @@ class RealFfmpeg(unittest.TestCase):
         got.write_bytes(out)
         self.assertLessEqual(vr.probe(got, FFPROBE)["kbps"], RECIPE["check"]["maxKbps"])
         self.assertEqual(vr.check(got, RECIPE, FFPROBE), [])
+
+    def test_short_busy_clips_pass_their_own_check(self):
+        # A few seconds of pure noise is the worst case for the bitrate cap:
+        # with v2's 16M buffer the recipe's own output averaged over 10 Mbps
+        # on a 2 s clip and was thrown away. Its output must pass its check.
+        for secs in (2, 5):
+            with self.subTest(seconds=secs):
+                p = self.dir / f"busy{secs}.mp4"
+                subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi",
+                                "-i", "testsrc2=size=1920x1080:rate=30", "-t", str(secs),
+                                "-vf", "noise=alls=80:allf=t+u", "-c:v", "libx264", "-preset", "ultrafast",
+                                "-crf", "18", "-pix_fmt", "yuv420p", str(p)], check=True)
+                out, _, info = self.compress(p.read_bytes())
+                self.assertEqual(info.get("compressedBy"), "server", info)
+                got = self.dir / f"busy{secs}_out.mp4"
+                got.write_bytes(out)
+                self.assertEqual(vr.check(got, RECIPE, FFPROBE), [])
+                self.assertLessEqual(vr.probe(got, FFPROBE)["kbps"], RECIPE["check"]["maxKbps"])
 
     def test_forced_portrait_pads_a_landscape_clip(self):
         # Passes as landscape, but it's for the portrait splash slot.
