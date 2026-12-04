@@ -41,6 +41,18 @@ Rules:
   storage, which takes the load off the CMS. Off until the bucket and job are
   set up (jobs/screen_copies/README.md). Server-only; no app update.
 
+- **After setting up a screen from your phone, you land on its page.** The
+  phone setup page now opens the new screen's page in the CMS straight away,
+  where you add its content, instead of stopping at "Screen set up". It also
+  now looks like the rest of the CMS (same colours, type, buttons and dark
+  mode) while staying a few KB, so it still opens quickly on a weak signal.
+- **Shorter download address: s.smartechworld.com/d.** It opens the install
+  page, and works however it's typed on a tablet keyboard ("/D", "/Download").
+  The old /download, /install and /apk links still work, also in any case. The
+  install page, the phone setup page and the "update available" message now
+  show the short address. The short s. address only serves the install page
+  and APK downloads; anything else typed there goes to the main CMS address.
+
 ## v0.2.25
 
 - **Sync groups no longer switch themselves off.** Every server restart used to
