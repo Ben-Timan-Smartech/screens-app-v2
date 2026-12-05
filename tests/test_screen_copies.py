@@ -2,6 +2,7 @@
 serving copies behind /media. Cloud Storage and Drive are faked; real ffmpeg
 runs when the machine has it (CI does: ubuntu runners ship ffmpeg)."""
 
+import gzip
 import http.client
 import importlib.util
 import json
@@ -537,6 +538,65 @@ class ServerCopies(unittest.TestCase):
             with serve._STATE_LOCK:
                 serve._media_delivery.update({"stores": {}, "screens": {}})
 
+    def test_the_library_file_is_not_looked_at_per_video(self):
+        # 04/12/2026: every copy lookup looked at library.json, which on Cloud
+        # Run is a gcsfuse file (about 0.1 ms a look). With 1,573 copies that
+        # was 3,148 looks per /api/library and the CMS's CPU sat at 100%.
+        looks = []
+        real = serve.LIBRARY_JSON
+
+        class CountingPath(type(real)):
+            def stat(self, *a, **k):
+                looks.append("stat")
+                return super().stat(*a, **k)
+
+            def is_file(self, *a, **k):
+                looks.append("is_file")
+                return super().is_file(*a, **k)
+
+        serve.LIBRARY_JSON = CountingPath(real)
+        try:
+            serve._load_library()
+            looks.clear()
+            data, _ = serve._library_with_logos()
+            for _ in range(20):
+                serve._with_screen_copy({"id": "t-1", "url": f"/media/{COPY_ID}"}, "proxy")
+                serve._library_lookup_by_id("t-1")
+        finally:
+            serve.LIBRARY_JSON = real
+        self.assertEqual(looks, [])
+        # ...and the overlay still did its job.
+        by_id = {v["id"]: v for v in data["videos"]}
+        self.assertEqual((by_id["t-1"]["width"], by_id["t-1"]["height"]), (1920, 1080))
+        self.assertNotIn("screenCopy", by_id["t-3"])
+
+    def test_library_changes_still_show(self):
+        path = serve.LIBRARY_JSON
+        original = path.read_text(encoding="utf-8")
+
+        def write_title(title):
+            lib = json.loads(original)
+            lib["videos"][1]["title"] = title
+            before = path.stat().st_mtime
+            path.write_text(json.dumps(lib), encoding="utf-8")
+            os.utime(path, (before + 10, before + 10))   # a newer mtime even on a coarse clock
+
+        try:
+            serve._load_library()
+            # Written by something else: seen on the next look, at most
+            # _LIBRARY_RECHECK_SECS later, not on every call.
+            write_title("Outside")
+            self.assertNotEqual(serve._library_lookup_by_id("t-2").get("title"), "Outside")
+            serve._LIBRARY_CACHE["checkedAt"] -= serve._LIBRARY_RECHECK_SECS
+            self.assertEqual(serve._library_lookup_by_id("t-2").get("title"), "Outside")
+            # Our own writes reset "mtime" to 0, which forces a look at once.
+            write_title("Ours")
+            serve._LIBRARY_CACHE["mtime"] = 0.0
+            self.assertEqual(serve._library_lookup_by_id("t-2").get("title"), "Ours")
+        finally:
+            path.write_text(original, encoding="utf-8")
+            serve._LIBRARY_CACHE.update({"mtime": 0.0, "data": None, "by_drive_id": None})
+
     def test_delivery_settings_round_trip(self):
         r, data = self._get("/api/media-delivery", method="POST", body=json.dumps({"storeId": "s7", "mode": "redirect"}),
                             headers={"Content-Type": "application/json"})
@@ -569,7 +629,73 @@ class ServerCopies(unittest.TestCase):
         self.assertEqual(v["t-1"]["screenCopy"]["method"], "encode")
         self.assertNotIn("screenCopy", v["t-2"])
         self.assertNotIn("screenCopy", v["t-3"])          # stale copy isn't advertised
-        self.assertIn(f"-c{serve._COPY_MAP.version}", etag)
+        self.assertRegex(etag, r'^"lib-[0-9a-f]{20}"$')
+
+    def test_library_is_built_once_until_something_changes(self):
+        # 05/12/2026: every screen's 5-minute library pull (about 0.9 a second
+        # across the fleet), and every product-card /api/state, rebuilt the
+        # whole payload: about a tenth of the CMS's CPU.
+        builds = []
+        real_build = serve._build_library_payload
+
+        def counting_build():
+            builds.append(1)
+            return real_build()
+
+        path = serve.LIBRARY_JSON
+        original = path.read_text(encoding="utf-8")
+        serve._build_library_payload = counting_build
+        try:
+            serve._LIBRARY_CACHE["mtime"] = 0.0
+            data, etag = serve._library_with_logos()
+            builds.clear()
+            for _ in range(20):
+                self.assertEqual(serve._library_with_logos()[1], etag)
+                serve._product_card_for({"id": "t-1", "url": f"/media/{COPY_ID}"})
+                serve._library_video_by_path(f"/media/{COPY_ID}")
+            r, body = self._get("/api/library")
+            self.assertEqual((r.status, r.getheader("ETag")), (200, etag))
+            self.assertEqual(json.loads(body), data)
+            r, _ = self._get("/api/library", headers={"If-None-Match": etag})
+            self.assertEqual(r.status, 304)
+            self.assertEqual(builds, [])
+
+            # A change to the file is a new payload with a new ETag...
+            lib = json.loads(original)
+            lib["videos"][1]["title"] = "Changed " + "x" * 5000   # big enough to be gzipped
+            path.write_text(json.dumps(lib), encoding="utf-8")
+            serve._LIBRARY_CACHE["mtime"] = 0.0           # what our own writes do
+            data2, etag2 = serve._library_with_logos()
+            self.assertEqual(len(builds), 1)
+            self.assertNotEqual(etag2, etag)
+            self.assertTrue({v["id"]: v for v in data2["videos"]}["t-2"]["title"].startswith("Changed"))
+            r, gz = self._get("/api/library", headers={"Accept-Encoding": "gzip"})
+            self.assertEqual((r.getheader("Content-Encoding"), r.getheader("ETag")), ("gzip", etag2))
+            self.assertEqual(json.loads(gzip.decompress(gz)), data2)
+            self.assertEqual(len(builds), 1)
+            # ...but the same content written again keeps its ETag, so screens
+            # that already have it get a 304.
+            path.write_text(json.dumps(lib), encoding="utf-8")
+            serve._LIBRARY_CACHE["mtime"] = 0.0
+            self.assertEqual(serve._library_with_logos()[1], etag2)
+        finally:
+            serve._build_library_payload = real_build
+            path.write_text(original, encoding="utf-8")
+            serve._LIBRARY_CACHE.update({"mtime": 0.0, "data": None, "by_drive_id": None})
+
+    def test_a_copies_change_is_a_new_library_etag(self):
+        cm = serve._COPY_MAP
+        _, etag = serve._library_with_logos()
+        saved = (cm._records, cm.version)
+        try:
+            records = dict(cm._records)
+            records[COPY_ID] = {**records[COPY_ID], "width": 1280, "height": 720}
+            cm._records, cm.version = records, cm.version + 1
+            data, etag2 = serve._library_with_logos()
+            self.assertNotEqual(etag2, etag)
+            self.assertEqual({v["id"]: v for v in data["videos"]}["t-1"]["width"], 1280)
+        finally:
+            cm._records, cm.version = saved
 
 
 if __name__ == "__main__":

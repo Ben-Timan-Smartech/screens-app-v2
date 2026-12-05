@@ -93,12 +93,28 @@ class RemoteLibrary(
     private val _state = MutableStateFlow(Library())
     val state: StateFlow<Library> = _state
 
+    // v0.2.27: the ETag of the library in [state] and the server it came from,
+    // sent back as If-None-Match. Every screen refreshes every 5 minutes, and
+    // without this each refresh downloaded the whole library (~300 KB, about
+    // 23 GB a day across the fleet) even when nothing had changed. Now an
+    // unchanged library is a tiny 304. Saved next to [cacheFile] so it
+    // survives a restart along with the library it belongs to.
+    @Volatile private var etag: String? = null
+    @Volatile private var etagBase: String? = null
+    private val etagFile: File? = cacheFile?.let { File(it.path + ".etag") }
+
+    private fun haveLibrary(): Boolean =
+        _state.value.brands.isNotEmpty() || _state.value.videos.isNotEmpty()
+
     suspend fun refresh(serverUrl: String?) {
         if (serverUrl.isNullOrBlank()) return
         val base = serverUrl.trimEnd('/')
         runCatching {
-            val req = Request.Builder().url("$base/api/library").build()
-            httpClient.newCall(req).execute().use { r ->
+            val builder = Request.Builder().url("$base/api/library")
+            ifNoneMatchFor(base, haveLibrary(), etagBase, etag)?.let { builder.header("If-None-Match", it) }
+            httpClient.newCall(builder.build()).execute().use { r ->
+                // Unchanged since our copy: keep it.
+                if (r.code == 304) return@use
                 if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
                 val raw = r.body?.string() ?: ""
                 val lib = json.decodeFromString<Library>(raw)
@@ -117,6 +133,8 @@ class RemoteLibrary(
                     v.copy(mediaUrl = url)
                 }
                 _state.value = lib.copy(videos = items)
+                etag = r.header("ETag")?.takeIf { it.isNotBlank() }
+                etagBase = base
                 writeCache(_state.value)
                 LogBuffer.i("RemoteLibrary", "Fetched ${items.size} videos across ${lib.brands.size} brands")
             }
@@ -127,8 +145,18 @@ class RemoteLibrary(
      *  reboot and is available to the picker before the next network fetch. */
     private fun writeCache(lib: Library) {
         val f = cacheFile ?: return
-        runCatching { f.writeText(json.encodeToString(Library.serializer(), lib)) }
+        // The saved ETag goes first and comes back last, so a crash in between
+        // leaves no ETag (a full download next time), never an ETag that
+        // belongs to a different library.
+        etagFile?.let { side -> runCatching { side.delete() } }
+        val saved = runCatching { f.writeText(json.encodeToString(Library.serializer(), lib)) }
             .onFailure { LogBuffer.throttledW("RemoteLibrary", "library-cache-write-fail", "Cache write failed: ${it.message}") }
+            .isSuccess
+        val e = etag
+        val b = etagBase
+        if (saved && e != null && b != null) {
+            etagFile?.let { side -> runCatching { side.writeText(formatSaved(b, e)) } }
+        }
     }
 
     /** Hydrate [state] from the on-disk cache when we have no live data yet.
@@ -144,8 +172,29 @@ class RemoteLibrary(
             val lib = json.decodeFromString<Library>(f.readText())
             if (lib.brands.isNotEmpty() || lib.videos.isNotEmpty()) {
                 _state.value = lib
+                etagFile?.takeIf { it.exists() }?.let { side ->
+                    parseSaved(side.readText())?.let { (b, e) -> etagBase = b; etag = e }
+                }
                 LogBuffer.i("RemoteLibrary", "Loaded cached library: ${lib.videos.size} videos, ${lib.brands.size} brands")
             }
         }.onFailure { LogBuffer.throttledW("RemoteLibrary", "library-cache-read-fail", "Cache read failed: ${it.message}") }
+    }
+
+    companion object {
+        /** The If-None-Match to send, or null for a full download. Only when
+         *  we hold a library that came from this same server with an ETag:
+         *  a library from another server carries that server's video links. */
+        fun ifNoneMatchFor(base: String, haveLibrary: Boolean, savedBase: String?, savedEtag: String?): String? =
+            if (haveLibrary && !savedEtag.isNullOrBlank() && savedBase == base) savedEtag else null
+
+        /** The saved ETag file: the server on the first line, the ETag on the second. */
+        fun formatSaved(base: String, etag: String): String =
+            listOf(base, etag).joinToString(System.lineSeparator())
+
+        fun parseSaved(text: String): Pair<String, String>? {
+            val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            if (lines.size != 2) return null
+            return lines[0] to lines[1]
+        }
     }
 }

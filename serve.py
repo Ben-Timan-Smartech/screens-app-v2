@@ -21,6 +21,7 @@ import html
 import http.server
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -49,6 +50,7 @@ import db          # noqa: E402  (after drive_client import-guard above)
 import auth        # noqa: E402
 import video_recipe  # noqa: E402  (the shared screen video recipe; stdlib only)
 import media_copies  # noqa: E402  (screen copies in Cloud Storage; stdlib only)
+import billboard     # noqa: E402  (Times Square billboard page for SEDNA Creator; stdlib only)
 
 PROJECT = Path(__file__).resolve().parent
 APP_DIR = PROJECT / "app"
@@ -600,6 +602,10 @@ CUSTOM_STORES_JSON = Path(os.environ.get(
 TMRW_DETAILS_JSON = Path(os.environ.get("SCREENS_TMRW_DETAILS_PATH", _state_path_default("tmrw_details.json")))
 # v0.2.26: prices typed in by hand in the CMS (see _manual_prices).
 MANUAL_PRICES_JSON = Path(os.environ.get("SCREENS_MANUAL_PRICES_PATH", _state_path_default("manual_prices.json")))
+# Times Square billboard: the private link SEDNA Creator plays (see billboard.py).
+BILLBOARD_JSON = Path(os.environ.get("SCREENS_BILLBOARD_PATH", _state_path_default("billboard.json")))
+# Where the Billboard Scheduler (bookings) lives, for the CMS page's link to it.
+BILLBOARD_SCHEDULER_URL = os.environ.get("SCREENS_BILLBOARD_SCHEDULER_URL", "").strip()
 # v0.2.26: dated promotions (see _promotions).
 PROMOTIONS_JSON = Path(os.environ.get("SCREENS_PROMOTIONS_PATH", _state_path_default("promotions.json")))
 # v0.2.26: videos that show another library video's product card (see _card_links).
@@ -674,6 +680,9 @@ _screens: dict[str, dict] = {}      # deviceId -> registry (last heartbeat, devi
 _custom_stores: dict[str, dict] = {}
 # v0.2.26: media path -> {prices, products, title, brand, updatedAt, updatedBy}
 _manual_prices: dict[str, dict] = {}
+# Billboard: {feedKey, createdAt, createdBy}. Written only when someone makes
+# a new link, never on a request path.
+_billboard: dict = {}
 # v0.2.26: {"entries": [{id, source, sku, name, city, currency, start, end,
 # price, was}], "lastActive": [ids live at the last check], "v": stamp}
 _promotions: dict = {"entries": [], "lastActive": []}
@@ -1156,7 +1165,7 @@ def _atomic_write_json(path: Path, data: object) -> None:
     should instead use the coalesced *_soon variants, which hand the write to
     the background flusher (see _flush_state_loop) so it never runs under the
     lock."""
-    _atomic_write_text(path, json.dumps(data, indent=2))
+    _atomic_write_text(path, json.dumps(data))
 
 
 def _save_per_screen() -> None:
@@ -1244,14 +1253,17 @@ def _flush_state_loop() -> None:
         try:
             per_screen_text = None
             screens_text = None
+            # Compact, not indent=2: an indent makes json use its pure-Python
+            # encoder, about 6x slower, and this runs under the lock every
+            # request waits on (screens.json was ~400 KB on 05/12/2026).
             with _STATE_LOCK:
                 if _per_screen_dirty:
-                    per_screen_text = json.dumps(_per_screen, indent=2)
+                    per_screen_text = json.dumps(_per_screen)
                     _per_screen_dirty = False
                 # _screens stays throttled: lastHeartbeat churns on every beat and
                 # the object must stay under the GCS per-object write cap.
                 if _screens_dirty and (time.monotonic() - _screens_flushed_at) >= _SCREENS_FLUSH_SEC:
-                    screens_text = json.dumps(_screens, indent=2)
+                    screens_text = json.dumps(_screens)
                     _screens_dirty = False
                     _screens_flushed_at = time.monotonic()
             # Disk I/O with the lock released. Thread-id-tagged temp files (see
@@ -1262,6 +1274,80 @@ def _flush_state_loop() -> None:
                 _atomic_write_text(SCREENS_JSON, screens_text)
         except Exception as e:
             print(f"[state] flush loop error: {e}", file=sys.stderr)
+
+
+# 05/12/2026: each tablet log upload appended to <logs>/<deviceId>.jsonl
+# while the tablet waited. On Cloud Run that's a gcsfuse file, and an append
+# re-uploads the whole object (up to 2 MB) when it's closed: about 256 ms per
+# upload. The handler now queues the lines and answers at once; one writer
+# thread appends them, in order, usually within a fraction of a second.
+_DEVICE_LOG_QUEUE: "queue.Queue[tuple[Path, bytes]]" = queue.Queue(maxsize=5000)
+_DEVICE_LOG_WRITER: dict = {"thread": None}
+_DEVICE_LOG_WRITER_LOCK = threading.Lock()
+_DEVICE_LOG_MAX_BYTES = 2 * 1024 * 1024    # past this, keep the newest 1 MB
+
+
+def _append_device_log(target: Path, data: bytes) -> None:
+    """Append to one device's log file, trimming it to the newest 1 MB once
+    it passes 2 MB so a flapping tablet can't fill the disk."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        if target.is_file() and target.stat().st_size > _DEVICE_LOG_MAX_BYTES:
+            with open(target, "rb") as f:
+                f.seek(-1024 * 1024, os.SEEK_END)
+                tail = f.read()
+            # Drop the partial first line.
+            nl = tail.find(b"\n")
+            if nl >= 0:
+                tail = tail[nl + 1:]
+            with open(target, "wb") as f:
+                f.write(tail)
+    except Exception:
+        # Trimming is best-effort; the append below still happens.
+        pass
+    with open(target, "ab") as f:
+        f.write(data)
+
+
+def _device_log_writer_loop() -> None:
+    """Background daemon: write queued tablet log lines, one append per file
+    for whatever has arrived since the last pass."""
+    while True:
+        batch: dict[Path, list[bytes]] = {}
+        target, data = _DEVICE_LOG_QUEUE.get()
+        batch.setdefault(target, []).append(data)
+        while True:
+            try:
+                target, data = _DEVICE_LOG_QUEUE.get_nowait()
+            except queue.Empty:
+                break
+            batch.setdefault(target, []).append(data)
+        for target, chunks in batch.items():
+            try:
+                _append_device_log(target, b"".join(chunks))
+            except Exception as e:
+                print(f"[logs] couldn't write a tablet log batch: {type(e).__name__}: {e}", file=sys.stderr)
+            finally:
+                for _ in chunks:
+                    _DEVICE_LOG_QUEUE.task_done()
+
+
+def _queue_device_log(target: Path, data: bytes) -> None:
+    """Hand tablet log lines to the writer thread (started on first use)."""
+    if not data:
+        return
+    if _DEVICE_LOG_WRITER["thread"] is None:
+        with _DEVICE_LOG_WRITER_LOCK:
+            if _DEVICE_LOG_WRITER["thread"] is None:
+                t = threading.Thread(target=_device_log_writer_loop, daemon=True, name="device-log-writer")
+                t.start()
+                _DEVICE_LOG_WRITER["thread"] = t
+    try:
+        _DEVICE_LOG_QUEUE.put_nowait((target, data))
+    except queue.Full:
+        # Storage has stalled for a long while. These are diagnostics, not
+        # state: drop the batch rather than tie up request threads.
+        print("[logs] tablet log queue full, dropped a batch", file=sys.stderr)
 
 
 def _save_custom_stores() -> None:
@@ -2914,9 +3000,10 @@ def _tmrw_build_videos_locked(rows: list) -> None:
     print(f"[tmrwvideos] {total} assigned video(s) across {len(by_brand)} brand(s) from tm:rw", file=sys.stderr)
 
 
-def _library_with_logos() -> tuple[dict, str]:
-    """Library payload enriched with tm:rw data. Returns (data, etag).
-    Never mutates the shared library cache — builds a fresh dict.
+def _build_library_payload() -> dict:
+    """Library payload enriched with tm:rw data. Builds a fresh dict and
+    never changes the shared library cache. Callers go through
+    _library_payload, which builds this once per change.
 
     Per brand: `logoUrl` (case-insensitive name match).
     Per video: `tmrwAssigned` (bool — tm:rw knows this file as an
@@ -2925,8 +3012,9 @@ def _library_with_logos() -> tuple[dict, str]:
     name for grouping). Unmatched videos get tmrwAssigned=false so the
     CMS can bucket them as orphans.
 
-    ETag folds in the logo + videos map hashes so a tm:rw refresh
-    invalidates client caches without waiting for a Drive re-sync."""
+    The ETag (see _library_payload) comes from the finished payload, so a
+    tm:rw refresh invalidates client caches without waiting for a Drive
+    re-sync."""
     data = _load_library()
     logos = _brand_logo_map()
     vids = _tmrw_videos_map()
@@ -3113,9 +3201,7 @@ def _library_with_logos() -> tuple[dict, str]:
         out["brands"] = brands_out
 
     # Screen copies: the size and dimensions a screen actually downloads.
-    copies_tag = ""
     if _COPY_MAP is not None and isinstance(out.get("videos"), list):
-        copies_tag = f"-c{_COPY_MAP.version}"
         overlaid = []
         for v in out["videos"]:
             did = _drive_id_from_media(v.get("mediaUrl")) if v.get("type", "video") == "video" else None
@@ -3130,12 +3216,62 @@ def _library_with_logos() -> tuple[dict, str]:
                     v["width"], v["height"] = rec["width"], rec["height"]
             overlaid.append(v)
         out["videos"] = overlaid
+    return out
 
-    etag = (
-        f'"lib-{int(_LIBRARY_CACHE.get("mtime") or 0)}'
-        f'-{_BRAND_LOGO_CACHE["hash"]}-{_TMRW_VIDEOS_CACHE["hash"]}{copies_tag}"'
-    )
-    return out, etag
+
+# 05/12/2026: every screen pulls /api/library every 5 minutes for the staff
+# menu (about 0.9 a second across the fleet), and each pull rebuilt the whole
+# payload: about a tenth of the CMS's one CPU, and while it ran every other
+# request waited for the interpreter. Product-card screens rebuilt it once per
+# playlist item on every /api/state, inside _STATE_LOCK. The payload only
+# changes when one of its inputs does, so it's built once per change and the
+# same copy (already serialised and gzipped) is handed to everyone.
+_LIBRARY_PAYLOAD: dict = {"key": None, "data": None, "etag": None, "raw": b"", "gzip": None}
+_LIBRARY_PAYLOAD_LOCK = threading.Lock()
+
+
+def _library_payload_key() -> tuple:
+    """What the payload is built from: the library file (its reload count),
+    the tm:rw logo + videos maps (content hashes) and the screen-copies map.
+    Cheap: every part is already cached."""
+    lib = _load_library()
+    _brand_logo_map()
+    _tmrw_videos_map()
+    # A missing library file gives a fresh empty dict, not the cached one.
+    gen = _LIBRARY_CACHE.get("gen") if lib is _LIBRARY_CACHE.get("data") else -1
+    copies = (_COPY_MAP, _COPY_MAP.version) if _COPY_MAP is not None else None
+    return (gen, _BRAND_LOGO_CACHE["hash"], _TMRW_VIDEOS_CACHE["hash"], copies)
+
+
+def _library_payload() -> dict:
+    """The built /api/library payload: {"data", "etag", "raw", "gzip"}.
+    Shared by every caller, so nothing may change it. The ETag is a hash of
+    the bytes, so it moves exactly when the content does and survives a
+    restart."""
+    global _LIBRARY_PAYLOAD
+    key = _library_payload_key()
+    p = _LIBRARY_PAYLOAD
+    if p["key"] == key:
+        return p
+    with _LIBRARY_PAYLOAD_LOCK:
+        if _LIBRARY_PAYLOAD["key"] == key:   # built by another thread while we waited
+            return _LIBRARY_PAYLOAD
+        import gzip as _gzip
+        import hashlib
+        data = _build_library_payload()
+        raw = json.dumps(data).encode("utf-8")
+        p = {"key": key, "data": data, "raw": raw,
+             "etag": f'"lib-{hashlib.sha1(raw).hexdigest()[:20]}"',
+             "gzip": _gzip.compress(raw, compresslevel=5)}
+        _LIBRARY_PAYLOAD = p
+    return p
+
+
+def _library_with_logos() -> tuple[dict, str]:
+    """(payload, etag) for the enriched library. The dict is shared: read it,
+    never change it."""
+    p = _library_payload()
+    return p["data"], p["etag"]
 
 
 # v0.1.86: card data for the shopper-facing product card — the tm:rw-enriched
@@ -3813,6 +3949,7 @@ def _load_state_from_disk() -> None:
             (PROMOTIONS_JSON, "_promotions"),
             (CARD_LINKS_JSON, "_card_links"),
             (MEDIA_DELIVERY_JSON, "_media_delivery"),
+            (BILLBOARD_JSON, "_billboard"),
         ]:
             if not path.is_file():
                 continue
@@ -3851,6 +3988,9 @@ def _load_state_from_disk() -> None:
                 elif target_name == "_card_links":
                     _card_links.clear()
                     _card_links.update(raw)
+                elif target_name == "_billboard":
+                    _billboard.clear()
+                    _billboard.update(raw)
                 elif target_name == "_media_delivery":
                     _media_delivery["stores"] = dict(raw.get("stores") or {})
                     _media_delivery["screens"] = dict(raw.get("screens") or {})
@@ -3900,6 +4040,21 @@ def _load_state_from_disk() -> None:
 import collections  # local-scope to keep the imports section above untouched
 
 _ACTIVITY_LOG: collections.deque = collections.deque(maxlen=200)
+
+# Billboard reports (see Handler._serve_billboard_report). Memory only.
+_billboard_reports: collections.deque = collections.deque(maxlen=200)
+_BILLBOARD_LOCK = threading.Lock()
+_BILLBOARD_REPORT_MAX_BYTES = 16 * 1024
+_BILLBOARD_MIN_GAP_S = 2.0
+_BILLBOARD_BEAT_LOG_EVERY_S = 15 * 60
+_billboard_last_report_at = 0.0
+_billboard_last_logged_beat = 0.0
+# The Mac watcher: last 100 check-ins and the newest screenshot, memory only.
+_billboard_watch: collections.deque = collections.deque(maxlen=100)
+_billboard_shot: dict = {"data": b"", "at": 0.0}
+_BILLBOARD_SHOT_MAX_BYTES = 3 * 1024 * 1024
+_BILLBOARD_WATCH_LOG_EVERY_S = 30 * 60
+_billboard_watch_logged: dict = {"at": 0.0, "sedna": None}
 
 
 def _log_activity(
@@ -4594,12 +4749,26 @@ def _compute_playback(items: list, group_id: str, current_revision: int, now: fl
 # Also indexed by Drive file ID so /media/<id> can answer size/mimetype
 # requests without a redundant Drive API call (Drive throttles those
 # aggressively when tablets + CMS all stream concurrently after a scan).
-_LIBRARY_CACHE: dict = {"mtime": 0.0, "data": None, "by_drive_id": None}
+_LIBRARY_CACHE: dict = {"mtime": 0.0, "data": None, "by_drive_id": None, "checkedAt": 0.0, "gen": 0}
+
+# How often to look at library.json for a newer version. On Cloud Run /data is
+# a gcsfuse mount, where one look costs about 0.1 ms of the CMS's single CPU.
+# Callers look videos up one at a time: /api/library once per video (screen
+# copies, 04/12/2026) and /api/state once or twice per playlist item, so looking
+# at the file on every call cost 3,148 looks per library request and pinned the
+# CPU at 100%. Our own writes reset "mtime" to 0, which forces a look, so an
+# edit still shows at once; this only delays a change made by something else.
+_LIBRARY_RECHECK_SECS = 2.0
 
 
 def _load_library() -> dict:
     """Cached library read. Re-loads only when the file's mtime bumps,
-    and rebuilds the drive-id → entry index alongside the videos list."""
+    and rebuilds the drive-id → entry index alongside the videos list.
+    Looks at the file at most every _LIBRARY_RECHECK_SECS."""
+    now = time.monotonic()
+    if (_LIBRARY_CACHE["data"] is not None and _LIBRARY_CACHE["mtime"]
+            and now - _LIBRARY_CACHE.get("checkedAt", 0.0) < _LIBRARY_RECHECK_SECS):
+        return _LIBRARY_CACHE["data"]
     if not LIBRARY_JSON.is_file():
         return {"brands": [], "videos": []}
     mtime = LIBRARY_JSON.stat().st_mtime
@@ -4623,6 +4792,10 @@ def _load_library() -> dict:
         _LIBRARY_CACHE["data"] = data
         _LIBRARY_CACHE["by_drive_id"] = index
         _LIBRARY_CACHE["mtime"] = mtime
+        # Moves on every reload, so the built /api/library payload (see
+        # _library_payload) knows the file changed, even within one second.
+        _LIBRARY_CACHE["gen"] = _LIBRARY_CACHE.get("gen", 0) + 1
+    _LIBRARY_CACHE["checkedAt"] = now
     return _LIBRARY_CACHE["data"]
 
 
@@ -5670,6 +5843,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         m_setup = re.match(r"^/setup(?:/([A-Za-z0-9-]{1,16}))?$", raw_path)
         if m_setup:
             self._serve_setup_page(_normalise_setup_code(m_setup.group(1) or "")); return
+        # Times Square billboard: the page SEDNA Creator plays. Public, but
+        # only at the private link (see billboard.py); anything else is 404.
+        if raw_path.startswith("/billboard/"):
+            self._serve_billboard_page(raw_path[len("/billboard/"):]); return
         super().do_GET()
 
     def do_HEAD(self) -> None:
@@ -5701,6 +5878,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0] == "/api/experiences/upload":
             self._serve_api_experience_upload()
+            return
+        m_bw = re.match(r"^/api/billboard/watcher/([A-Za-z0-9_-]{16,64})/(report|shot)$", self.path.split("?", 1)[0])
+        if m_bw:
+            if m_bw.group(2) == "shot":
+                self._serve_billboard_watch_shot(m_bw.group(1))
+            else:
+                self._serve_billboard_watch_report(m_bw.group(1))
+            return
+        m_bb = re.match(r"^/api/billboard/([A-Za-z0-9_-]{16,64})/report$", self.path.split("?", 1)[0])
+        if m_bb:
+            self._serve_billboard_report(m_bb.group(1))
             return
         if self.path.startswith("/api/"):
             self._serve_api_post()
@@ -5825,7 +6013,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         status: int = 200,
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
-        body = json.dumps(payload).encode("utf-8")
+        self._send_json_body(json.dumps(payload).encode("utf-8"), None, status, extra_headers)
+
+    def _send_json_body(
+        self,
+        body: bytes,
+        gzipped: bytes | None = None,
+        status: int = 200,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        """Send JSON that's already serialised. `gzipped` is the same body
+        already compressed (the built library keeps one), else it's done here."""
         # v0.1.20: gzip JSON responses over ~4 KB when the client
         # accepts it. The /api/library response is the biggest by far
         # (~450 kB raw on a typical fleet) and was the slow path the
@@ -5834,14 +6032,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # to ~80 kB. Smaller responses skip compression because the
         # CPU + header overhead isn't worth it.
         accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
-        gzipped = False
-        if len(body) > 4096 and "gzip" in accept_enc:
-            import gzip as _gzip
-            body = _gzip.compress(body, compresslevel=5)
-            gzipped = True
+        use_gzip = len(body) > 4096 and "gzip" in accept_enc
+        if use_gzip:
+            if gzipped is None:
+                import gzip as _gzip
+                gzipped = _gzip.compress(body, compresslevel=5)
+            body = gzipped
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        if gzipped:
+        if use_gzip:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
@@ -6400,6 +6599,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 "appVersion":       APP_VERSION,
                 "latestRelease":    _release_info(),
             })
+            return
+
+        if path == "/api/billboard/watcher/shot":
+            if self._require_perm("billboard.view") is None:
+                return
+            shot = _billboard_shot.get("data") or b""
+            if not shot:
+                self._send_json({"error": "no_screenshot"}, status=404); return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(shot)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(shot)
+            return
+
+        if path == "/api/billboard":
+            user = self._require_perm("billboard.view")
+            if user is None:
+                return
+            self._send_json(self._billboard_status(user))
             return
 
         # ── Platform metrics (founders' dashboard) ───────────────
@@ -7034,7 +7254,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # v0.1.63: brands enriched with tm:rw logoUrl; the ETag
             # folds in the logo-map hash so a logo refresh also
             # invalidates client caches.
-            data, etag = _library_with_logos()
+            # Built once per change (see _library_payload), so a poll costs
+            # a lookup, not a rebuild.
+            lib_payload = _library_payload()
+            etag = lib_payload["etag"]
             if self.headers.get("If-None-Match") == etag:
                 self.send_response(304)
                 self.send_header("ETag", etag)
@@ -7042,7 +7265,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._cors_headers()
                 self.end_headers()
                 return
-            self._send_json(data, extra_headers=[("ETag", etag)])
+            self._send_json_body(lib_payload["raw"], lib_payload["gzip"],
+                                 extra_headers=[("ETag", etag)])
             return
 
         if path == "/api/experiences":
@@ -7166,6 +7390,44 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def _serve_api_post(self) -> None:
         path = self.path.split("?", 1)[0]
         body = self._read_json()
+
+        # Billboard: make (or replace) the private link Creator plays. The
+        # old link stops working straight away.
+        if path == "/api/billboard/watcher-key":
+            user = self._require_perm("billboard.edit")
+            if user is None:
+                return
+            replacing = bool(_billboard.get("watcherKey"))
+            with _STATE_LOCK:
+                _billboard.update({"watcherKey": billboard.new_key(), "watcherCreatedAt": time.time()})
+                snapshot = dict(_billboard)
+            _atomic_write_json(BILLBOARD_JSON, snapshot)
+            _log_activity("settings",
+                          "Made a new install command for the billboard Mac watcher" if replacing
+                          else "Set up the billboard Mac watcher",
+                          who=user.get("display_name"), icon="settings")
+            self._send_json(self._billboard_status(user))
+            return
+
+        if path == "/api/billboard/link":
+            user = self._require_perm("billboard.edit")
+            if user is None:
+                return
+            replacing = bool(_billboard.get("feedKey"))
+            with _STATE_LOCK:
+                _billboard.update({
+                    "feedKey":   billboard.new_key(),
+                    "createdAt": time.time(),
+                    "createdBy": user.get("display_name") or user.get("email") or "",
+                })
+                snapshot = dict(_billboard)
+            _atomic_write_json(BILLBOARD_JSON, snapshot)
+            _log_activity("settings",
+                          "Made a new billboard link (the old one stopped working)" if replacing
+                          else "Made the billboard link for SEDNA Creator",
+                          who=user.get("display_name"), icon="settings")
+            self._send_json(self._billboard_status(user))
+            return
 
         # v0.1.59: connection test for an integration secret. Calls the
         # remote API server-side so the key never leaves the CMS server
@@ -7869,43 +8131,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             entries = body.get("entries")
             if not isinstance(entries, list) or not entries:
                 self._send_json({"ok": True, "wrote": 0}); return
-            LOGS_DIR.mkdir(parents=True, exist_ok=True)
             target = LOGS_DIR / f"{safe_dev}.jsonl"
-            # Trim if the file is over 2 MB — keep the tail. .jsonl
-            # files don't have nested structure, so we can rebuild
-            # the last N kB cheaply.
-            try:
-                if target.is_file() and target.stat().st_size > 2 * 1024 * 1024:
-                    with open(target, "rb") as f:
-                        f.seek(-1024 * 1024, os.SEEK_END)
-                        tail = f.read()
-                    # Drop the partial first line.
-                    nl = tail.find(b"\n")
-                    if nl >= 0:
-                        tail = tail[nl + 1:]
-                    with open(target, "wb") as f:
-                        f.write(tail)
-            except Exception:
-                # Trimming is best-effort; if it fails the next write
-                # still appends and we'll just have a bigger file.
-                pass
             app_version = body.get("appVersion") or "unknown"
-            with open(target, "ab") as f:
-                for e in entries:
-                    if not isinstance(e, dict):
-                        continue
-                    record = {
-                        "deviceId":   device_id,
-                        "appVersion": app_version,
-                        "time":       e.get("time"),
-                        "level":      e.get("level"),
-                        "tag":        e.get("tag"),
-                        "message":    e.get("message"),
-                    }
-                    if e.get("cause"):
-                        record["cause"] = e.get("cause")
-                    f.write(json.dumps(record).encode("utf-8"))
-                    f.write(b"\n")
+            lines = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                record = {
+                    "deviceId":   device_id,
+                    "appVersion": app_version,
+                    "time":       e.get("time"),
+                    "level":      e.get("level"),
+                    "tag":        e.get("tag"),
+                    "message":    e.get("message"),
+                }
+                if e.get("cause"):
+                    record["cause"] = e.get("cause")
+                lines.append(json.dumps(record).encode("utf-8") + b"\n")
+            # Written by a background thread: on gcsfuse an append
+            # re-uploads the whole file (up to 2 MB), about 256 ms that the
+            # tablet used to wait for. See _queue_device_log.
+            _queue_device_log(target, b"".join(lines))
             self._send_json({"ok": True, "wrote": len(entries)})
             return
 
@@ -9845,6 +10091,177 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         )
         self._send_json({"ok": True})
 
+    # ── Times Square billboard ─────────────────────────────────────
+
+    def _billboard_base_url(self) -> str:
+        if auth.PUBLIC_URL:
+            return auth.PUBLIC_URL.rstrip("/")
+        host = (self.headers.get("Host") or "").strip()
+        scheme = "http" if host.startswith(("127.0.0.1", "localhost")) else "https"
+        return f"{scheme}://{host}" if host else ""
+
+    def _billboard_status(self, user: dict) -> dict:
+        """What the CMS Billboard page shows. The link itself (it IS the key)
+        only goes to people who can make a new one."""
+        key = _billboard.get("feedKey") or ""
+        can_edit = auth.has_permission(user, "billboard.edit")
+        with _BILLBOARD_LOCK:
+            reports = list(_billboard_reports)
+        recent = reports[-20:]
+        wkey = _billboard.get("watcherKey") or ""
+        with _BILLBOARD_LOCK:
+            watch = list(_billboard_watch)
+            shot_at = _billboard_shot.get("at") or None
+        base = self._billboard_base_url()
+        return {
+            "hasLink":       bool(key),
+            "link":          billboard.feed_link(self._billboard_base_url(), key) if (key and can_edit) else None,
+            "linkCreatedAt": _billboard.get("createdAt"),
+            "linkCreatedBy": _billboard.get("createdBy"),
+            "canEdit":       can_edit,
+            "layout":        billboard.LAYOUT,
+            "schedulerUrl":  BILLBOARD_SCHEDULER_URL or None,
+            "summary":       billboard.summary(reports),
+            "recent":        list(reversed(recent)),
+            "watcher": {
+                "hasKey":    bool(wkey),
+                "install":   billboard.watcher_install_command(base, wkey) if (wkey and can_edit) else None,
+                "uninstall": (billboard.watcher_install_command(base, wkey) + " -s uninstall") if (wkey and can_edit) else None,
+                "summary":   billboard.watcher_summary(watch, now=time.time()),
+                "shotAt":    shot_at if _billboard_shot.get("data") else None,
+            },
+        }
+
+    def _serve_billboard_page(self, key: str) -> None:
+        """The page SEDNA Creator plays at /billboard/<key>.
+
+        app/billboard.html with this request's data dropped in, like the phone
+        setup page. Wrong or missing key: a plain 404, no hint either way."""
+        key = key.strip("/")
+        m_w = re.match(r"^watcher/([A-Za-z0-9_-]{16,64})/install\.sh$", key)
+        if m_w:
+            self._serve_billboard_watcher_script(m_w.group(1)); return
+        if not billboard.key_matches(_billboard.get("feedKey") or "", key):
+            self.send_error(404); return
+        data = {
+            "mode":       "test",
+            "layout":     billboard.LAYOUT,
+            "timezone":   billboard.TIMEZONE,
+            "reportPath": f"/api/billboard/{key}/report",
+            "serverNow":  round(time.time() * 1000),
+        }
+        try:
+            template = (APP_DIR / "billboard.html").read_text(encoding="utf-8")
+        except OSError:
+            self.send_error(500, "Billboard page missing"); return
+        # Safe inside <script>: no "</script>" or "<!--" can be formed.
+        blob = json.dumps(data, separators=(",", ":")).replace("<", chr(92) + "u003c")   # i.e. the JSON escape for "<"
+        body = template.replace("__DATA__", blob).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_billboard_watcher_script(self, key: str) -> None:
+        """The Mac watcher's install script, with this server and the
+        watcher key filled in. Wrong key: 404."""
+        if not billboard.key_matches(_billboard.get("watcherKey") or "", key):
+            self.send_error(404); return
+        try:
+            template = (APP_DIR / "billboard-watcher.sh").read_text(encoding="utf-8")
+        except OSError:
+            self.send_error(500, "Watcher script missing"); return
+        script = billboard.watcher_script(template.replace(chr(13) + chr(10), chr(10)),
+                                          self._billboard_base_url(), key)
+        if script is None:
+            self.send_error(500, "Server address not usable"); return
+        body = script.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_billboard_watch_report(self, key: str) -> None:
+        """POST /api/billboard/watcher/<key>/report, once a minute from the
+        Mac. Memory only, plus a log line when SEDNA starts or stops and every
+        30 minutes otherwise."""
+        if not billboard.key_matches(_billboard.get("watcherKey") or "", key):
+            self._send_json({"error": "not_found"}, status=404); return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > _BILLBOARD_REPORT_MAX_BYTES:
+            self._send_json({"error": "bad_size"}, status=413); return
+        try:
+            raw = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json({"error": "bad_json"}, status=400); return
+        now = time.time()
+        report = billboard.clean_watch(raw, now=now)
+        if report is None:
+            self._send_json({"error": "bad_report"}, status=400); return
+        sedna = tuple(report.get("sedna") or [])
+        with _BILLBOARD_LOCK:
+            _billboard_watch.append(report)
+            log_it = (sedna != _billboard_watch_logged["sedna"]
+                      or now - _billboard_watch_logged["at"] > _BILLBOARD_WATCH_LOG_EVERY_S)
+            if log_it:
+                _billboard_watch_logged.update({"at": now, "sedna": sedna})
+        if log_it:
+            print(billboard.watch_log_line(report), file=sys.stderr)
+        self._send_json({"ok": True})
+
+    def _serve_billboard_watch_shot(self, key: str) -> None:
+        """POST /api/billboard/watcher/<key>/shot: a JPEG of the Mac's main
+        display, every 5 minutes. Only the newest is kept, in memory."""
+        if not billboard.key_matches(_billboard.get("watcherKey") or "", key):
+            self._send_json({"error": "not_found"}, status=404); return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > _BILLBOARD_SHOT_MAX_BYTES:
+            self._send_json({"error": "bad_size"}, status=413); return
+        data = self.rfile.read(length)
+        if not billboard.is_jpeg(data):
+            self._send_json({"error": "not_jpeg"}, status=400); return
+        with _BILLBOARD_LOCK:
+            _billboard_shot.update({"data": data, "at": time.time()})
+        self._send_json({"ok": True})
+
+    def _serve_billboard_report(self, key: str) -> None:
+        """POST /api/billboard/<key>/report: what the billboard's player said
+        about itself. Kept in memory only (last 200) plus a log line, so a
+        chatty page never writes to storage."""
+        if not billboard.key_matches(_billboard.get("feedKey") or "", key):
+            self._send_json({"error": "not_found"}, status=404); return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > _BILLBOARD_REPORT_MAX_BYTES:
+            self._send_json({"error": "bad_size"}, status=413); return
+        try:
+            raw = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json({"error": "bad_json"}, status=400); return
+        now = time.time()
+        report = billboard.clean_report(raw, now=now)
+        if report is None:
+            self._send_json({"error": "bad_report"}, status=400); return
+        global _billboard_last_report_at, _billboard_last_logged_beat
+        with _BILLBOARD_LOCK:
+            # One client (plus Creator's preview): anything faster than this
+            # is a loop gone wrong, not information.
+            if now - _billboard_last_report_at < _BILLBOARD_MIN_GAP_S and report["kind"] == "beat":
+                self._send_json({"ok": True, "kept": False}); return
+            _billboard_last_report_at = now
+            _billboard_reports.append(report)
+            log_it = report["kind"] != "beat" or now - _billboard_last_logged_beat > _BILLBOARD_BEAT_LOG_EVERY_S
+            if log_it and report["kind"] == "beat":
+                _billboard_last_logged_beat = now
+        if log_it:
+            print(billboard.log_line(report), file=sys.stderr)
+        self._send_json({"ok": True, "kept": True})
+
     def _serve_setup_page(self, code: str) -> None:
         """Phone setup page: /setup (type a code) and /setup/<code> (the QR).
 
@@ -10586,7 +11003,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # Quieter than the default stdlib log line.
     def log_message(self, fmt: str, *args) -> None:
-        sys.stderr.write(f"{self.address_string()} - {fmt % args}\n")
+        # The request line carries the path, and the billboard's path is its
+        # key: mask it so it never reaches Cloud Logging.
+        sys.stderr.write(f"{self.address_string()} - {billboard.redact(fmt % args)}\n")
 
     def handle_one_request(self) -> None:
         try:
