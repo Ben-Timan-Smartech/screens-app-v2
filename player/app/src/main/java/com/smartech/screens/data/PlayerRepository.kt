@@ -14,8 +14,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -554,6 +556,10 @@ class PlayerRepository(
          *  start soon. A cache hint, not a playlist — see [updatePreload].
          *  An older server omits it → nothing to preload. */
         val preload: List<LivePreloadItem> = emptyList(),
+        /** v0.2.28: store sleep (see [SleepSchedule]). Null = this screen
+         *  never sleeps. Kept raw so a block this build can't read never
+         *  fails the whole /api/state decode; [applySleep] parses it. */
+        val sleep: kotlinx.serialization.json.JsonElement? = null,
     )
 
     /** v0.2.18: one upcoming-event item to cache ahead of time. Every field is
@@ -721,6 +727,106 @@ class PlayerRepository(
 
     /** v0.2.23: true while ScreenAwake is holding the box awake. Heartbeat only. */
     @Volatile var awakeHeld: Boolean = false
+
+    // ── v0.2.28: store sleep ─────────────────────────────────────────────
+    // While the store is shut the screen goes black (see SleepSchedule). The
+    // server's block is persisted, so a box restarted with the network down
+    // still keeps to the hours. MainActivity re-checks every few seconds
+    // through [updateSleep] and feeds touches and key presses to
+    // [noteSleepInput].
+
+    /** The store's sleep block, or null when this screen never sleeps. */
+    val sleepBlockFlow: Flow<SleepBlock?> =
+        store.sleepBlockJson.distinctUntilChanged().map { SleepSchedule.decode(it) }
+
+    private val _sleeping = MutableStateFlow(false)
+    /** True while the screen should be black. */
+    val sleepingFlow: StateFlow<Boolean> = _sleeping.asStateFlow()
+
+    /** A tap or button press keeps the screen awake until this (server ms). */
+    @Volatile private var sleepWokenUntilMs: Long = 0L
+    @Volatile private var lastSleepBlock: SleepBlock? = null
+    private var _sleepApplied: String? = null
+    private var _sleepPersistedAtMs: Long = 0L
+    private var heartbeatSoonJob: Job? = null
+
+    /** The wall clock corrected to the server's (0 offset until the first poll). */
+    private fun serverNowWallMs(): Long = System.currentTimeMillis() + _serverOffsetMs.value
+
+    /** Work out whether the screen should be black now. [hold] keeps it awake
+     *  whatever the hours say (the staff overlay is open), and staff get the
+     *  usual minutes after they close it, as if they had just tapped. */
+    fun updateSleep(block: SleepBlock?, hold: Boolean) {
+        lastSleepBlock = block
+        val now = serverNowWallMs()
+        if (hold && SleepSchedule.isAsleep(block, now, sleepWokenUntilMs)) {
+            sleepWokenUntilMs = now + SleepSchedule.touchWakeMs(block)
+        }
+        val asleep = SleepSchedule.isAsleep(block, now, sleepWokenUntilMs)
+        if (asleep != _sleeping.value) {
+            _sleeping.value = asleep
+            LogBuffer.i(TAG, if (asleep) "Store sleep → asleep" else "Store sleep → awake")
+            heartbeatSoon()
+        }
+    }
+
+    /**
+     * A touch or key press. Returns true when it woke a sleeping screen, so
+     * the caller swallows it instead of passing the tap through to whatever
+     * is underneath. While woken, every touch pushes the wake further out.
+     */
+    fun noteSleepInput(): Boolean {
+        val block = lastSleepBlock ?: return false
+        val now = serverNowWallMs()
+        val wasAsleep = _sleeping.value
+        if (!wasAsleep && now >= sleepWokenUntilMs) return false
+        sleepWokenUntilMs = now + SleepSchedule.touchWakeMs(block)
+        if (wasAsleep) {
+            _sleeping.value = false
+            LogBuffer.i(TAG, "Store sleep → woken by a tap or button")
+            heartbeatSoon()
+        }
+        return wasAsleep
+    }
+
+    /** Take the sleep block from a state poll. Writes DataStore only on a real
+     *  change, or hourly so the stored coverage stays fresh: apply() runs on
+     *  every poll. A block this build can't read keeps the last good one. */
+    private fun applySleep(raw: kotlinx.serialization.json.JsonElement?) {
+        val off = raw == null || raw is kotlinx.serialization.json.JsonNull
+        val block = if (off) null else SleepSchedule.decode(raw.toString())
+        if (!off && block == null) {
+            LogBuffer.throttledW(TAG, "sleep-parse", "Store sleep block unreadable; keeping the last one")
+            return
+        }
+        val sig = SleepSchedule.signature(block)
+        val now = System.currentTimeMillis()
+        if (sig == _sleepApplied && now - _sleepPersistedAtMs < 3_600_000L) return
+        if (sig != _sleepApplied) {
+            LogBuffer.i(
+                TAG,
+                if (block == null) "Store sleep → off"
+                else "Store sleep → on (${block.awakeWindows.size} awake windows, override=${block.override?.mode ?: "none"})",
+            )
+        }
+        _sleepApplied = sig
+        _sleepPersistedAtMs = now
+        val json = block?.let { SleepSchedule.encode(it) }
+        liveScope.launch { store.setSleepBlockJson(json) }
+    }
+
+    /** Heartbeat now (debounced) so the CMS shows Asleep or awake within
+     *  seconds, not at the next tick. */
+    private fun heartbeatSoon() {
+        if (heartbeatSoonJob?.isActive == true) return
+        heartbeatSoonJob = liveScope.launch {
+            delay(1_000L)
+            val base = store.liveServerUrl.first()?.trimEnd('/')
+            if (!base.isNullOrBlank()) {
+                runCatching { sendHeartbeat(base, lastLiveRevision) }
+            }
+        }
+    }
 
     /** Signature of the last content mode we persisted, so the 3s poll only
      *  writes DataStore on a real change (same idea as _rotationApplied). */
@@ -1198,6 +1304,9 @@ class PlayerRepository(
             liveScope.launch { store.setRotation(state.rotation) }
             LogBuffer.i(TAG, "Display rotation → ${state.rotation}°")
         }
+
+        // v0.2.28: store sleep. Persisted on change; MainActivity decides.
+        applySleep(state.sleep)
 
         // v0.1.92: guided-experience URL. Same silent-update pattern — the
         // experience overlay observes the flow and shows/hides itself; it
@@ -2455,6 +2564,9 @@ class PlayerRepository(
               "screenOn": ${power?.isInteractive ?: "null"},
               "keyguardLocked": ${keyguard?.isKeyguardLocked ?: "null"},
               "awakeHeld": $awakeHeld,
+              "sleeping": ${_sleeping.value},
+              "sleepSupport": true,
+              "sleepWokenUntilMs": ${sleepWokenUntilMs.takeIf { it > serverNowWallMs() } ?: 0L},
               "sync": ${syncReportJson()}
             }
         """.trimIndent()

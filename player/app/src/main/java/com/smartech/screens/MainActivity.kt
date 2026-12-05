@@ -22,12 +22,14 @@ import androidx.compose.ui.Alignment
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.util.UnstableApi
 import com.smartech.screens.data.PlayerRepository
+import com.smartech.screens.data.SleepSchedule
 import com.smartech.screens.data.WebPageConfig
 import com.smartech.screens.player.PlayerController
 import com.smartech.screens.player.PlayerScreen
 import com.smartech.screens.player.ProductInfoCardOverlay
 import com.smartech.screens.player.RotatedRoot
 import com.smartech.screens.player.ScreenAwake
+import com.smartech.screens.player.SleepScreen
 import com.smartech.screens.player.TabletCommandPalette
 import com.smartech.screens.player.TapNextOverlay
 import com.smartech.screens.player.WebPageScreen
@@ -157,6 +159,12 @@ class MainActivity : ComponentActivity() {
 
     /** The keycode that started the current hold; 0 when no hold in progress. */
     private var holdKeyCode = 0
+
+    /** v0.2.28: true from a touch that woke a sleeping screen until that
+     *  finger lifts. See [dispatchTouchEvent]. */
+    private var swallowingWakeTouch = false
+    /** v0.2.28: the key whose press woke a sleeping screen; 0 when none. */
+    private var wakeKeyCode = 0
 
     /**
      * True while the staff overlay is on screen (PIN, playlist, brand picker,
@@ -310,6 +318,29 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // v0.2.28: store sleep. The hours are fixed times, so re-check every
+        // few seconds; the staff overlay holds the screen awake while open.
+        lifecycleScope.launch {
+            combine(repo.sleepBlockFlow, staffOverlayVisible) { block, staff -> block to staff }
+                .collectLatest { (block, staff) ->
+                    while (true) {
+                        repo.updateSleep(block, hold = staff)
+                        delay(SLEEP_TICK_MS)
+                    }
+                }
+        }
+        // While asleep, take the backlight as low as the window allows (an
+        // HDMI box just outputs black). Keep-screen-on stays, so the box never
+        // locks and a tap still reaches us.
+        lifecycleScope.launch {
+            repo.sleepingFlow.collect { asleep ->
+                val lp = window.attributes
+                lp.screenBrightness =
+                    if (asleep) SLEEP_BRIGHTNESS else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = lp
+            }
+        }
+
         val tvLike = InputMode.isTvLike(this)
         isTvLike = tvLike
         Log.i(
@@ -346,13 +377,17 @@ class MainActivity : ComponentActivity() {
                 }.collectAsState(initial = Pair<WebPageConfig?, Boolean>(null, !PlayerRepository.WEB_MODE_SUPPORTED))
                 val (webPage, webKnown) = webSlot
                 val webActive = webPage != null
+                // v0.2.28: store sleep. The player stops (nothing plays to a
+                // black screen) and the watchdog with it; waking recomposes
+                // PlayerScreen, which re-applies the playlist.
+                val asleep by repo.sleepingFlow.collectAsState()
                 // The playback watchdog would read a stopped player as a stall
                 // and restart the app, so it's off while the page is up; the
                 // page has its own watchdog. Stopping the player stops a hidden
                 // video loop from burning the box under the WebView. Switching
                 // back recomposes PlayerScreen, which re-applies the playlist.
-                LaunchedEffect(webActive) {
-                    if (webActive) {
+                LaunchedEffect(webActive, asleep) {
+                    if (webActive || asleep) {
                         watchdog.stop()
                         controller.suspendForWebPage()
                     } else {
@@ -371,6 +406,11 @@ class MainActivity : ComponentActivity() {
                     BackHandler(enabled = true) { /* swallow */ }
 
                     when {
+                        asleep -> {
+                            val block by repo.sleepBlockFlow.collectAsState(initial = null)
+                            val hasTouch = remember { InputMode.hasTouch(this@MainActivity) }
+                            SleepScreen(SleepSchedule.message(block, hasTouch))
+                        }
                         webPage != null -> WebPageScreen(config = webPage, repository = repo)
                         webKnown -> PlayerScreen(controller = controller, repository = repo)
                         else -> Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black))
@@ -429,7 +469,7 @@ class MainActivity : ComponentActivity() {
                     // when one is set — otherwise the card would paint over it.
                     val experienceActive by repo.experienceUrlFlow.collectAsState()
                     // v0.2.16: same for a web page — it owns the screen.
-                    if (!staffUp && experienceActive == null && !webActive) {
+                    if (!staffUp && experienceActive == null && !webActive && !asleep) {
                         val playingItems = (cardState as? PlayerRepository.State.Playing)
                             ?.items?.map { it.item } ?: emptyList()
                         val currentItem = cardMediaId?.let { id ->
@@ -452,7 +492,7 @@ class MainActivity : ComponentActivity() {
                     // or a guided experience owns the screen; `tapNext` is
                     // already false for sync-group members (server-forced).
                     val tapNextOn by repo.tapNextFlow.collectAsState()
-                    if (!staffUp && experienceActive == null && !webActive) {
+                    if (!staffUp && experienceActive == null && !webActive && !asleep) {
                         TapNextOverlay(
                             enabled = tapNextOn && cardState is PlayerRepository.State.Playing,
                             onNext = { controller.skipToNext() },
@@ -518,13 +558,26 @@ class MainActivity : ComponentActivity() {
     /**
      * Watch every touch for the four-corner staff unlock — and take none of them.
      *
-     * ALWAYS returns super.dispatchTouchEvent(ev). This method observes; it never
-     * consumes. That's the whole point: the corners stay live for whatever is
+     * Returns super.dispatchTouchEvent(ev): this method observes, it doesn't
+     * consume. That's the whole point: the corners stay live for whatever is
      * underneath (an experience's own buttons, the product card, Next), while the
      * unlock sequence is still recognised. See the field declarations up top for
-     * why the previous overlay couldn't do both.
+     * why the previous overlay couldn't do both. One exception (v0.2.28): a
+     * touch that wakes a sleeping screen is kept.
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        // v0.2.28: the one exception. A touch that wakes a sleeping screen is
+        // kept, finger down to finger up, so it can't press whatever appears
+        // underneath. While woken, each touch pushes the wake further out.
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            swallowingWakeTouch = (application as ScreensApp).repository.noteSleepInput()
+        }
+        if (swallowingWakeTouch) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                swallowingWakeTouch = false
+            }
+            return true
+        }
         if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
             !isTvLike &&                       // TVs unlock by holding OK
             !staffOverlayVisible.value          // don't re-arm inside the staff UI
@@ -589,6 +642,19 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val k = event.keyCode
+        // v0.2.28: any button wakes a sleeping screen. That press is kept,
+        // auto-repeats and release included, so it can't also start the
+        // hold-OK unlock or click something.
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (event.repeatCount == 0 && (application as ScreensApp).repository.noteSleepInput()) {
+                wakeKeyCode = k
+                return true
+            }
+            if (k == wakeKeyCode) return true
+        } else if (event.action == KeyEvent.ACTION_UP && k == wakeKeyCode) {
+            wakeKeyCode = 0
+            return true
+        }
         // v0.1.29: USB-keyboard `/` opens the tablet-side command
         // palette — same shortcut as the CMS. Fires on ACTION_DOWN
         // (single-tap, not hold). Suppressed when the staff overlay
@@ -667,6 +733,8 @@ class MainActivity : ComponentActivity() {
         holdKeyCode = 0
         unlockFiredThisHold = false
         _holdStartedAtFlow.value = null
+        wakeKeyCode = 0
+        swallowingWakeTouch = false
     }
 
     override fun onDestroy() {
@@ -695,6 +763,13 @@ class MainActivity : ComponentActivity() {
          * with it, the taps have to look deliberate.
          */
         const val CORNER_TIMEOUT_MS = 4_000L
+
+        /** v0.2.28: how often the store sleep schedule is re-checked. */
+        const val SLEEP_TICK_MS = 5_000L
+
+        /** v0.2.28: window brightness while asleep. Not 0: on some panels 0
+         *  means "screen off", which can take touch down with it. */
+        const val SLEEP_BRIGHTNESS = 0.01f
 
         /**
          * Every keycode we treat as "OK / Select" across the various TV

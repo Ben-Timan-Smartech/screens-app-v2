@@ -34,6 +34,11 @@ Rules:
   will stay awake because their player is too old to sleep.
 - **The web player (Holt TVs) sleeps too.** It goes black on the same hours and
   any remote button wakes it. (Server and web player, no app update.)
+- **Tablets and boxes sleep from this version.** The player stops, the screen
+  goes black and the backlight drops as low as it goes. A tap or any remote
+  button wakes it; that first touch only wakes the screen and doesn't press
+  anything. The hours are kept on the device, so a box restarted with no
+  network still sleeps on time. (App update.)
 
 ## v0.2.27
 

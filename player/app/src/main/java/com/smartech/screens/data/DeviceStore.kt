@@ -112,6 +112,11 @@ class DeviceStore(private val context: Context) {
         // the first network round-trip completes — and so an offline launch
         // doesn't drop the tablet to the splash loop.
         val LastPlaylistJson = stringPreferencesKey("last_playlist_json")
+
+        // v0.2.28: the store's sleep block from /api/state (JSON SleepBlock),
+        // kept so a box restarted while the network is down still keeps to
+        // the store's hours. Absent = never sleeps.
+        val SleepBlock = stringPreferencesKey("sleep_block")
     }
 
     /** Ensures a stable per-install device id. Called exactly once at first launch. */
@@ -168,6 +173,10 @@ class DeviceStore(private val context: Context) {
     val locTable: Flow<String?>      = context.dataStore.data.map { it[Keys.LocTable] }
     val locScreenCode: Flow<String?> = context.dataStore.data.map { it[Keys.LocScreenCode] }
     val liveServerUrl: Flow<String?> = context.dataStore.data.map { it[Keys.LiveServerUrl] }
+
+    /** v0.2.28: last sleep block from the server (JSON), or null. */
+    val sleepBlockJson: Flow<String?> = context.dataStore.data.map { it[Keys.SleepBlock] }
+    suspend fun setSleepBlockJson(value: String?) { editStr(Keys.SleepBlock, value) }
 
     /**
      * `true` once the screen has been through first-run setup. Required fields:
