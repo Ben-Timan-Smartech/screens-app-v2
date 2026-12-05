@@ -442,6 +442,7 @@ class ServerCopies(unittest.TestCase):
         serve.LIBRARY_JSON.write_text(json.dumps(lib), encoding="utf-8")
         serve._LIBRARY_CACHE.update({"mtime": 0.0, "data": None, "by_drive_id": None})
 
+        cls._saved_methods = {n: serve.Handler.__dict__[n] for n in ("_current_user", "_require_perm")}
         serve.Handler._current_user = lambda self: {"id": "u1", "display_name": "Tester", "role": "owner"}
         serve.Handler._require_perm = lambda self, perm: {"id": "u1", "display_name": "Tester", "role": "owner"}
         cls.httpd = serve.ThreadedServer(("127.0.0.1", 0), serve.Handler)
@@ -457,8 +458,8 @@ class ServerCopies(unittest.TestCase):
         serve.LIBRARY_JSON, serve.MEDIA_DELIVERY_JSON = cls._saved_paths
         serve._LIBRARY_CACHE.update({"mtime": 0.0, "data": None, "by_drive_id": None})
         mc.stream_object = cls._saved_stream
-        del serve.Handler._current_user
-        del serve.Handler._require_perm
+        for name, fn in cls._saved_methods.items():
+            setattr(serve.Handler, name, fn)
 
     def _get(self, path, headers=None, method="GET", body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

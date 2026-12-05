@@ -113,6 +113,9 @@ class Server(unittest.TestCase):
             self.end_headers()
             self.wfile.write(body)
 
+        cls._saved_methods = {n: serve.Handler.__dict__[n]
+                              for n in ("_serve_release_download", "_current_user", "_require_perm")}
+        cls._saved_release_info = serve._release_info
         serve.Handler._serve_release_download = fake_release_download
         serve._release_info = lambda: {"versionName": "0.2.99", "releaseUrl": "", "publishedAt": ""}
         serve.Handler._current_user = lambda self: dict(OWNER)
@@ -126,9 +129,9 @@ class Server(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
         auth.PUBLIC_URL = cls._saved_public
-        for name in ("_serve_release_download", "_current_user", "_require_perm"):
-            if name in serve.Handler.__dict__:
-                delattr(serve.Handler, name)
+        serve._release_info = cls._saved_release_info
+        for name, fn in cls._saved_methods.items():
+            setattr(serve.Handler, name, fn)
 
     def _req(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

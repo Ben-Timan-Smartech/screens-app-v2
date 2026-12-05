@@ -136,6 +136,7 @@ class Server(unittest.TestCase):
     def setUpClass(cls):
         cls._saved_public = auth.PUBLIC_URL
         auth.PUBLIC_URL = ""
+        cls._saved_methods = {n: serve.Handler.__dict__[n] for n in ("_current_user", "_require_perm")}
         serve.Handler._current_user = lambda self: dict(OWNER)
         serve.Handler._require_perm = lambda self, perm: dict(OWNER)
         serve._billboard.clear()
@@ -148,9 +149,8 @@ class Server(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
         auth.PUBLIC_URL = cls._saved_public
-        for name in ("_current_user", "_require_perm"):
-            if name in serve.Handler.__dict__:
-                delattr(serve.Handler, name)
+        for name, fn in cls._saved_methods.items():
+            setattr(serve.Handler, name, fn)
         serve._billboard.clear()
 
     def _req(self, method, path, body=None, headers=None, raw=None):
