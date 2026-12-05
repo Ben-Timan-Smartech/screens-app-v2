@@ -20,6 +20,12 @@ Rules:
 
 ## v0.2.27
 
+- **CMS pages stop waiting on storage.** To check who's signed in, every CMS
+  request read the users file from storage three times, and storage is slow on
+  the live server. The CMS now keeps that file in memory and still picks up
+  changes within 2 seconds. Tablet log uploads no longer wait while the log
+  file is saved, which took about a quarter of a second each time. (Server
+  only, no app update.)
 - **The CMS is quick again with screen copies switched on.** Since screen
   copies went live on 04/12, the CMS opened the video library file once for
   every video each time the library loaded, and once or twice for every video
