@@ -21,6 +21,7 @@ import html
 import http.server
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -1265,6 +1266,80 @@ def _flush_state_loop() -> None:
                 _atomic_write_text(SCREENS_JSON, screens_text)
         except Exception as e:
             print(f"[state] flush loop error: {e}", file=sys.stderr)
+
+
+# 05/12/2026: each tablet log upload appended to <logs>/<deviceId>.jsonl
+# while the tablet waited. On Cloud Run that's a gcsfuse file, and an append
+# re-uploads the whole object (up to 2 MB) when it's closed: about 256 ms per
+# upload. The handler now queues the lines and answers at once; one writer
+# thread appends them, in order, usually within a fraction of a second.
+_DEVICE_LOG_QUEUE: "queue.Queue[tuple[Path, bytes]]" = queue.Queue(maxsize=5000)
+_DEVICE_LOG_WRITER: dict = {"thread": None}
+_DEVICE_LOG_WRITER_LOCK = threading.Lock()
+_DEVICE_LOG_MAX_BYTES = 2 * 1024 * 1024    # past this, keep the newest 1 MB
+
+
+def _append_device_log(target: Path, data: bytes) -> None:
+    """Append to one device's log file, trimming it to the newest 1 MB once
+    it passes 2 MB so a flapping tablet can't fill the disk."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        if target.is_file() and target.stat().st_size > _DEVICE_LOG_MAX_BYTES:
+            with open(target, "rb") as f:
+                f.seek(-1024 * 1024, os.SEEK_END)
+                tail = f.read()
+            # Drop the partial first line.
+            nl = tail.find(b"\n")
+            if nl >= 0:
+                tail = tail[nl + 1:]
+            with open(target, "wb") as f:
+                f.write(tail)
+    except Exception:
+        # Trimming is best-effort; the append below still happens.
+        pass
+    with open(target, "ab") as f:
+        f.write(data)
+
+
+def _device_log_writer_loop() -> None:
+    """Background daemon: write queued tablet log lines, one append per file
+    for whatever has arrived since the last pass."""
+    while True:
+        batch: dict[Path, list[bytes]] = {}
+        target, data = _DEVICE_LOG_QUEUE.get()
+        batch.setdefault(target, []).append(data)
+        while True:
+            try:
+                target, data = _DEVICE_LOG_QUEUE.get_nowait()
+            except queue.Empty:
+                break
+            batch.setdefault(target, []).append(data)
+        for target, chunks in batch.items():
+            try:
+                _append_device_log(target, b"".join(chunks))
+            except Exception as e:
+                print(f"[logs] couldn't write a tablet log batch: {type(e).__name__}: {e}", file=sys.stderr)
+            finally:
+                for _ in chunks:
+                    _DEVICE_LOG_QUEUE.task_done()
+
+
+def _queue_device_log(target: Path, data: bytes) -> None:
+    """Hand tablet log lines to the writer thread (started on first use)."""
+    if not data:
+        return
+    if _DEVICE_LOG_WRITER["thread"] is None:
+        with _DEVICE_LOG_WRITER_LOCK:
+            if _DEVICE_LOG_WRITER["thread"] is None:
+                t = threading.Thread(target=_device_log_writer_loop, daemon=True, name="device-log-writer")
+                t.start()
+                _DEVICE_LOG_WRITER["thread"] = t
+    try:
+        _DEVICE_LOG_QUEUE.put_nowait((target, data))
+    except queue.Full:
+        # Storage has stalled for a long while. These are diagnostics, not
+        # state: drop the batch rather than tie up request threads.
+        print("[logs] tablet log queue full, dropped a batch", file=sys.stderr)
 
 
 def _save_custom_stores() -> None:
@@ -7955,43 +8030,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             entries = body.get("entries")
             if not isinstance(entries, list) or not entries:
                 self._send_json({"ok": True, "wrote": 0}); return
-            LOGS_DIR.mkdir(parents=True, exist_ok=True)
             target = LOGS_DIR / f"{safe_dev}.jsonl"
-            # Trim if the file is over 2 MB — keep the tail. .jsonl
-            # files don't have nested structure, so we can rebuild
-            # the last N kB cheaply.
-            try:
-                if target.is_file() and target.stat().st_size > 2 * 1024 * 1024:
-                    with open(target, "rb") as f:
-                        f.seek(-1024 * 1024, os.SEEK_END)
-                        tail = f.read()
-                    # Drop the partial first line.
-                    nl = tail.find(b"\n")
-                    if nl >= 0:
-                        tail = tail[nl + 1:]
-                    with open(target, "wb") as f:
-                        f.write(tail)
-            except Exception:
-                # Trimming is best-effort; if it fails the next write
-                # still appends and we'll just have a bigger file.
-                pass
             app_version = body.get("appVersion") or "unknown"
-            with open(target, "ab") as f:
-                for e in entries:
-                    if not isinstance(e, dict):
-                        continue
-                    record = {
-                        "deviceId":   device_id,
-                        "appVersion": app_version,
-                        "time":       e.get("time"),
-                        "level":      e.get("level"),
-                        "tag":        e.get("tag"),
-                        "message":    e.get("message"),
-                    }
-                    if e.get("cause"):
-                        record["cause"] = e.get("cause")
-                    f.write(json.dumps(record).encode("utf-8"))
-                    f.write(b"\n")
+            lines = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                record = {
+                    "deviceId":   device_id,
+                    "appVersion": app_version,
+                    "time":       e.get("time"),
+                    "level":      e.get("level"),
+                    "tag":        e.get("tag"),
+                    "message":    e.get("message"),
+                }
+                if e.get("cause"):
+                    record["cause"] = e.get("cause")
+                lines.append(json.dumps(record).encode("utf-8") + b"\n")
+            # Written by a background thread: on gcsfuse an append
+            # re-uploads the whole file (up to 2 MB), about 256 ms that the
+            # tablet used to wait for. See _queue_device_log.
+            _queue_device_log(target, b"".join(lines))
             self._send_json({"ok": True, "wrote": len(entries)})
             return
 
