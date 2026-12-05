@@ -12,6 +12,8 @@ For each video under Smartech/Screens/Brand Content on Google Drive:
   3. Check the result against the recipe. A result that fails isn't stored.
   4. Upload it as v/<sha256>.mp4 (immutable) and write copies/<driveId>.json.
      Failures go to errors/<driveId>.json; one bad file never stops the task.
+     A file that failed isn't tried again for a day, unless the file or the
+     recipe changes, so the hourly run doesn't re-encode a bad file every hour.
 
 Originals are never touched. Big originals are NOT downloaded into /tmp
 (Cloud Run's /tmp is memory): ffprobe/ffmpeg read Drive's alt=media URL
@@ -71,6 +73,7 @@ import video_recipe as vr   # noqa: E402
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")
 SKIP_FOLDERS = {"old", "_old", "archive", "raw"}      # as scan-videos.py
 CACHE_FOREVER = "public, max-age=31536000, immutable"
+RETRY_FAILED_AFTER = 24 * 3600      # seconds before a failed file is tried again
 
 
 def log(msg: str) -> None:
@@ -116,6 +119,34 @@ def is_current(existing: dict | None, f: dict, recipe_version) -> bool:
         return existing.get("sourceMd5") == md5
     # Drive gives no md5 (rare, e.g. a file still processing): fall back to size.
     return bool(f.get("size")) and str(existing.get("sourceBytes")) == str(f.get("size"))
+
+
+def recipe_fingerprint(recipe: dict) -> str:
+    """Short hash of what the recipe does (frames, ffmpeg arguments, check).
+    A failure recorded under another fingerprint is tried again at once."""
+    body = json.dumps({k: recipe.get(k) for k in ("frames", "ffmpegArgs", "check")}, sort_keys=True)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+
+
+def _age_seconds(iso: str | None, now: float) -> float | None:
+    try:
+        t = datetime.datetime.strptime(iso or "", "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+    return now - t.timestamp()
+
+
+def should_retry(failed: dict | None, f: dict, fingerprint: str, now: float | None = None) -> bool:
+    """False only for a recent failure of this same file under this same recipe."""
+    if not failed:
+        return True
+    if failed.get("recipeFingerprint") != fingerprint:
+        return True
+    md5 = f.get("md5Checksum")
+    if not md5 or failed.get("sourceMd5") != md5:
+        return True
+    age = _age_seconds(failed.get("at"), time.time() if now is None else now)
+    return age is None or age >= RETRY_FAILED_AFTER
 
 
 def decide(problems: list[str], ext: str) -> str:
@@ -208,6 +239,14 @@ class GcsStore:
                 out[name[len(mc.COPIES_PREFIX):-5]] = item.get("metadata") or {}
         return out
 
+    def errors(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for item in mc.list_objects(mc.ERRORS_PREFIX, bucket_name=self.bucket):
+            name = item.get("name") or ""
+            if name.endswith(".json"):
+                out[name[len(mc.ERRORS_PREFIX):-5]] = item.get("metadata") or {}
+        return out
+
     def has_object(self, name: str) -> bool:
         return mc.exists(name, bucket_name=self.bucket)
 
@@ -219,7 +258,8 @@ class GcsStore:
 
     def put_error(self, drive_id: str, err: dict) -> None:
         meta = {"error": (err.get("error") or "")[:500], "sourceName": (err.get("sourceName") or "")[:500],
-                "at": err.get("at")}
+                "at": err.get("at"), "sourceMd5": err.get("sourceMd5") or "",
+                "recipeFingerprint": err.get("recipeFingerprint") or ""}
         mc.put_json(mc.error_name(drive_id), err, meta, bucket_name=self.bucket)
 
     def clear_error(self, drive_id: str) -> None:
@@ -244,6 +284,14 @@ class LocalStore:
             for p in d.glob("*.json"):
                 rec = json.loads(p.read_text(encoding="utf-8"))
                 out[p.stem] = {k: str(v) for k, v in mc.record_metadata(rec).items()}
+        return out
+
+    def errors(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        d = self.root / mc.ERRORS_PREFIX
+        if d.is_dir():
+            for p in d.glob("*.json"):
+                out[p.stem] = json.loads(p.read_text(encoding="utf-8"))
         return out
 
     def has_object(self, name: str) -> bool:
@@ -324,13 +372,16 @@ def make_copy(f: dict, recipe: dict, source, work: str, *, ffmpeg: str = "ffmpeg
 
 
 def process_file(f: dict, recipe: dict, source, store, *, existing: dict | None = None,
-                 dry_run: bool = False, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
-                 threads: int = 0, timeout: float = 10800) -> dict:
+                 failed: dict | None = None, dry_run: bool = False, ffmpeg: str = "ffmpeg",
+                 ffprobe: str = "ffprobe", threads: int = 0, timeout: float = 10800) -> dict:
     """Copy one file. Never raises: failures are recorded and returned."""
     did = f["id"]
     version = recipe.get("version")
+    fingerprint = recipe_fingerprint(recipe)
     if is_current(existing, f, version):
         return {"driveId": did, "result": "skipped"}
+    if not should_retry(failed, f, fingerprint):
+        return {"driveId": did, "result": "failed-recently"}
     work = tempfile.mkdtemp(prefix="screen-copy-")
     t0 = time.time()
     try:
@@ -366,6 +417,7 @@ def process_file(f: dict, recipe: dict, source, store, *, existing: dict | None 
     except Exception as exc:  # noqa: BLE001 - record it, carry on with the next file
         err = {"driveId": did, "sourceName": f.get("name"), "brandFolder": f.get("brandFolder"),
                "sourceMd5": f.get("md5Checksum"), "recipeVersion": version,
+               "recipeFingerprint": fingerprint,
                "error": f"{type(exc).__name__}: {str(exc)[:400]}", "at": now_iso()}
         if not dry_run:
             try:
@@ -480,14 +532,17 @@ def main(argv: list[str] | None = None) -> int:
 
     files = mine(wanted(files, brands, ids, skip_parts), index, count)
     existing = store.existing()
+    failed = store.errors()
     log(f"[screen-copies] task {index + 1}/{count}: {len(files)} files, recipe v{recipe.get('version')}"
         f"{' (dry run)' if dry_run else ''}")
     counts: dict[str, int] = {}
     for n, f in enumerate(files, 1):
         res = process_file(f, recipe, make_source(f), store, existing=existing.get(f["id"]),
+                           # a file asked for by ID is always tried, even if it failed recently
+                           failed=None if ids else failed.get(f["id"]),
                            dry_run=dry_run, threads=threads, timeout=timeout)
         counts[res["result"]] = counts.get(res["result"], 0) + 1
-        if res["result"] != "skipped":
+        if res["result"] not in ("skipped", "failed-recently"):
             extra = (f"{res.get('method')} {res.get('bytes', 0) / 1e6:.1f} MB {res.get('sec')}s"
                      if res["result"] in ("copied", "dry-run") else res.get("error", ""))
             log(f"[screen-copies] {n}/{len(files)} {res['result']}: {f.get('brandFolder')}/{f.get('name')} {extra}")
