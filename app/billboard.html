@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Billboard</title>
+<!--
+  Times Square billboard: the page SEDNA Creator plays (served at the private
+  /billboard/<key> link; see billboard.py).
+
+  Test mode draws the sign's raster map so the wiring, smoothness and timing
+  can be checked on the real board:
+    - the 6528x704 ribbon is shown through two windows, row 1 (ribbon x
+      0-3455 at frame 0,0) and row 2 (ribbon x 3456-6527 at frame 0,704).
+      On the sign they read as one line: the ruler numbers and the sweep bar
+      should run on without a jump at the join.
+    - the panel below row 2 is outside the sign. It shows what the player can
+      do and is never seen on the billboard.
+  Options: ?bg=transparent (see Creator's background through the page),
+           ?clip=/media/<file> (play a video already laid out at 3840x2160).
+  Written as plain ES5 so an older embedded browser still runs it.
+-->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  html.clear, html.clear body { background: transparent; }
+  #stage { position: absolute; left: 0; top: 0; width: 3840px; height: 2160px;
+           transform-origin: 0 0; overflow: hidden; color: #fff;
+           font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  .win { position: absolute; height: 704px; overflow: hidden; }
+  .ribbon { position: absolute; top: 0; width: 6528px; height: 704px; }
+  .sec { position: absolute; top: 0; height: 704px; box-sizing: border-box;
+         border: 8px solid rgba(255,255,255,.9); }
+  .sec .name { position: absolute; left: 60px; top: 70px; font-size: 150px;
+               font-weight: 700; letter-spacing: 6px; }
+  .sec .px { position: absolute; left: 64px; top: 230px; font-size: 54px; opacity: .85; }
+  .tick { position: absolute; bottom: 0; width: 4px; background: #fff; }
+  .tick span { position: absolute; bottom: 70px; left: 10px; font-size: 40px; white-space: nowrap; }
+  .seam { position: absolute; top: 0; width: 0; height: 704px;
+          border-left: 6px dashed #8FBCB1; }
+  .seamtext { position: absolute; top: 400px; font-size: 120px; font-weight: 700;
+              white-space: nowrap; color: #8FBCB1; }
+  .clock { position: absolute; top: 330px; font-size: 200px; font-weight: 700;
+           font-variant-numeric: tabular-nums; letter-spacing: 4px; }
+  .sweep { position: absolute; top: 0; left: 0; width: 28px; height: 704px;
+           background: #fff; box-shadow: 0 0 40px #fff; will-change: transform; }
+  html.clear .sec { background: transparent !important; }
+  html.clear .ribbon { text-shadow: 0 0 14px #000, 0 0 4px #000; }
+  #video { position: absolute; left: 0; top: 0; width: 3840px; height: 2160px;
+           object-fit: fill; background: #000; display: none; }
+  #diag { position: absolute; left: 0; top: 1408px; width: 3840px; height: 752px;
+          box-sizing: border-box; padding: 40px 70px; background: #121212; color: #c8c8c8;
+          font: 44px/1.4 Menlo, Consolas, monospace; white-space: pre; z-index: 5; }
+  #diag b { color: #fff; font-weight: 700; }
+  #diag .ok { color: #8FBCB1; }
+  #diag .bad { color: #ff8a7a; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" muted loop playsinline preload="auto"></video>
+  <div class="win" id="row1"></div>
+  <div class="win" id="row2"></div>
+  <div id="diag">Starting...</div>
+</div>
+<script>
+var DATA = __DATA__;
+(function () {
+  "use strict";
+  var L = DATA.layout, RW = L.ribbon.width, RH = L.ribbon.height;
+  var params = parseQuery(location.search);
+  var clear = params.bg === "transparent";
+  var clip = safePath(params.clip);
+  // The CMS shows this page in a preview frame: that copy reports nothing,
+  // so the CMS only ever hears from the billboard itself.
+  var preview = params.preview === "1";
+  var pageId = Math.random().toString(36).slice(2, 10);
+  var startedAt = Date.now();
+  var stage = document.getElementById("stage");
+  var diag = document.getElementById("diag");
+  var video = document.getElementById("video");
+  if (clear) document.documentElement.className = "clear";
+
+  // ── Scale the 3840x2160 frame to whatever Creator gives the page ──
+  function fit() {
+    var s = Math.min(window.innerWidth / L.canvas.width, window.innerHeight / L.canvas.height);
+    if (!(s > 0)) s = 1;
+    stage.style.transform = s === 1 ? "" : "scale(" + s + ")";
+  }
+  window.addEventListener("resize", fit);
+  fit();
+
+  // ── Two windows onto one ribbon (SNA raster map) ──
+  var COLOURS = { Left: "#22566a", Centre: "#1d1d1d", Right: "#6a3f22" };
+  var sweeps = [], clocks = [];
+  function buildRibbon() {
+    var r = el("div", "ribbon");
+    for (var i = 0; i < L.sections.length; i++) {
+      var sec = L.sections[i];
+      var d = el("div", "sec");
+      d.style.left = sec.x + "px";
+      d.style.width = sec.width + "px";
+      d.style.background = COLOURS[sec.name] || "#222";
+      d.appendChild(text(el("div", "name"), sec.name.toUpperCase()));
+      d.appendChild(text(el("div", "px"), "ribbon x " + sec.x + "-" + (sec.x + sec.width - 1) + "  (" + sec.width + " px)"));
+      r.appendChild(d);
+    }
+    for (var x = 0; x <= RW; x += 256) {
+      var t = el("div", "tick");
+      t.style.left = Math.min(x, RW - 4) + "px";
+      t.style.height = (x % 1024 === 0 ? 60 : 30) + "px";
+      if (x % 512 === 0) t.appendChild(text(el("span"), String(x)));
+      r.appendChild(t);
+    }
+    var join = L.placements[1].src.x;
+    var seam = el("div", "seam"); seam.style.left = join + "px"; r.appendChild(seam);
+    var st = text(el("div", "seamtext"), "ONE CONTINUOUS LINE");
+    st.style.left = (join - 820) + "px";
+    r.appendChild(st);
+    var c = el("div", "clock"); c.style.left = (L.sections[1].x + 120) + "px";
+    r.appendChild(c); clocks.push(c);
+    var c2 = el("div", "clock"); c2.style.left = (L.sections[2].x + 500) + "px";
+    r.appendChild(c2); clocks.push(c2);
+    var sw = el("div", "sweep"); r.appendChild(sw); sweeps.push(sw);
+    return r;
+  }
+  for (var p = 0; p < L.placements.length; p++) {
+    var pl = L.placements[p];
+    var win = document.getElementById(pl.name);
+    win.style.left = pl.dst.x + "px";
+    win.style.top = pl.dst.y + "px";
+    win.style.width = pl.src.width + "px";
+    var rib = buildRibbon();
+    rib.style.left = (-pl.src.x) + "px";
+    win.appendChild(rib);
+  }
+
+  // ── Optional clip, already laid out for the 3840x2160 frame ──
+  var videoError = "";
+  if (clip) {
+    video.style.display = "block";
+    document.getElementById("row1").style.display = "none";
+    document.getElementById("row2").style.display = "none";
+    video.addEventListener("error", function () {
+      var e = video.error;
+      videoError = e ? ("code " + e.code + (e.message ? ": " + e.message : "")) : "error";
+    });
+    video.src = clip;
+    var pr = video.play();
+    if (pr && pr.catch) pr.catch(function (err) { videoError = "play() refused: " + (err && err.name || err); });
+  }
+  function videoState() {
+    if (!clip) return null;
+    var q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+    return {
+      src: clip, w: video.videoWidth || 0, h: video.videoHeight || 0,
+      playing: !video.paused && !video.ended && video.readyState > 2,
+      dropped: q ? q.droppedVideoFrames : (video.webkitDroppedFrameCount || 0),
+      total: q ? q.totalVideoFrames : (video.webkitDecodedFrameCount || 0),
+      error: videoError
+    };
+  }
+
+  // ── Frame rate: rAF gaps over the last ~5 s ──
+  var frames = [], worstGap = 0, sweepMs = 8000;
+  function tick(now) {
+    frames.push(now);
+    while (frames.length && now - frames[0] > 5000) frames.shift();
+    if (frames.length > 1) {
+      var g = frames[frames.length - 1] - frames[frames.length - 2];
+      if (g > worstGap) worstGap = g;
+    }
+    var x = ((now % sweepMs) / sweepMs) * (RW - 28);
+    var tf = "translateX(" + x.toFixed(1) + "px)";
+    for (var i = 0; i < sweeps.length; i++) {
+      sweeps[i].style.transform = tf;
+      sweeps[i].style.webkitTransform = tf;
+    }
+    requestAnimationFrame(tick);
+  }
+  function fps() {
+    if (frames.length < 2) return 0;
+    return Math.round(((frames.length - 1) * 1000 / (frames[frames.length - 1] - frames[0])) * 10) / 10;
+  }
+  requestAnimationFrame(tick);
+
+  // ── What the player can do ──
+  var probe = document.createElement("video");
+  var codecs = {
+    h264_4k:   can('video/mp4; codecs="avc1.640033"'),
+    h264_1080: can('video/mp4; codecs="avc1.640028"'),
+    hevc:      can('video/mp4; codecs="hvc1.1.6.L153.B0"'),
+    vp9:       can('video/webm; codecs="vp09.00.51.08"'),
+    av1:       can('video/mp4; codecs="av01.0.12M.08"')
+  };
+  function can(type) { try { return probe.canPlayType(type) || ""; } catch (e) { return ""; } }
+  var decode4k = {};
+  var gpu = "";
+  try {
+    var gl = document.createElement("canvas").getContext("webgl");
+    var ext = gl && gl.getExtension("WEBGL_debug_renderer_info");
+    gpu = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : (gl ? "WebGL (renderer hidden)" : "no WebGL");
+  } catch (e) { gpu = "no WebGL"; }
+
+  // ── Loads per day, to see how often Creator reopens the page ──
+  var loadsToday = 0;
+  if (!preview) try {
+    var k = "bb.loads." + nyDate();
+    loadsToday = (parseInt(localStorage.getItem(k) || "0", 10) || 0) + 1;
+    localStorage.setItem(k, String(loadsToday));
+  } catch (e) { loadsToday = 0; }
+
+  // ── Reports to the CMS ──
+  var lastSent = "", lastSendOk = null, errorsSent = 0;
+  function base(kind) {
+    return {
+      kind: kind, pageId: pageId, ua: navigator.userAgent,
+      viewport: { w: window.innerWidth, h: window.innerHeight },
+      screen: { w: screen.width, h: screen.height },
+      dpr: window.devicePixelRatio || 1, transparent: clear,
+      uptimeS: Math.round((Date.now() - startedAt) / 1000),
+      loadsToday: loadsToday, fps: fps(), gpu: gpu,
+      codecs: codecs, decode4k: decode4k, video: videoState()
+    };
+  }
+  function send(report) {
+    if (preview) return;
+    try {
+      var x = new XMLHttpRequest();
+      x.open("POST", DATA.reportPath, true);
+      x.setRequestHeader("Content-Type", "application/json");
+      x.onload = function () { lastSendOk = x.status < 300; lastSent = nyTime(); };
+      x.onerror = function () { lastSendOk = false; lastSent = nyTime(); };
+      x.send(JSON.stringify(report));
+    } catch (e) { lastSendOk = false; }
+  }
+  window.onerror = function (msg, src, line) {
+    if (errorsSent >= 5) return;
+    errorsSent++;
+    var r = base("error"); r.message = String(msg) + " (line " + line + ")";
+    send(r);
+  };
+  function sendLoad() { send(base("load")); }
+  var loadSent = false;
+  function sendLoadOnce() { if (!loadSent) { loadSent = true; sendLoad(); } }
+  if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
+    navigator.mediaCapabilities.decodingInfo({
+      type: "file",
+      video: { contentType: 'video/mp4; codecs="avc1.640033"', width: 3840, height: 2160,
+               bitrate: 40000000, framerate: 30 }
+    }).then(function (r) {
+      decode4k = { supported: !!r.supported, smooth: !!r.smooth, powerEfficient: !!r.powerEfficient };
+    }, function () {});
+  }
+  // After 3 s the frame-rate meter has something to say. A late decodingInfo
+  // answer still reaches the CMS with the next heartbeat.
+  setTimeout(sendLoadOnce, 3000);
+  setInterval(function () { send(base("beat")); }, 60000);
+
+  // ── Clock + diagnostics ──
+  function draw() {
+    var t = nyTime();
+    for (var i = 0; i < clocks.length; i++) clocks[i].textContent = t;
+    var v = videoState();
+    var lines = [
+      "<b>Billboard test page</b>   New York " + t + "   up " + dur(Date.now() - startedAt) +
+        "   loads today " + (loadsToday || "?") + "   page " + pageId,
+      "Viewport " + window.innerWidth + "x" + window.innerHeight + " @" + (window.devicePixelRatio || 1) +
+        "x   screen " + screen.width + "x" + screen.height + "   background " + (clear ? "transparent" : "black"),
+      "Frame rate " + fps() + " fps   worst gap " + Math.round(worstGap) + " ms",
+      "H.264 4K " + yes(codecs.h264_4k) + "   H.264 1080p " + yes(codecs.h264_1080) +
+        "   HEVC " + yes(codecs.hevc) + "   VP9 " + yes(codecs.vp9) + "   AV1 " + yes(codecs.av1),
+      "4K decode " + (decode4k.supported === undefined ? "not reported" :
+        flag(decode4k.supported, "supported") + ", " + flag(decode4k.smooth, "smooth") + ", " +
+        flag(decode4k.powerEfficient, "power-efficient")),
+      "GPU " + esc(gpu),
+      v ? ("Video " + esc(v.src) + "   " + v.w + "x" + v.h + "   " + (v.playing ? "playing" : "not playing") +
+           "   dropped " + v.dropped + " of " + v.total + (v.error ? "   <span class=bad>" + esc(v.error) + "</span>" : ""))
+        : "Video none (add ?clip=/media/file.mp4 to test one)",
+      "Report to CMS " + (preview ? "off (CMS preview)" : lastSendOk === null ? "sending..." : (lastSendOk ? "<span class=ok>sent " + lastSent + "</span>" : "<span class=bad>failed " + lastSent + "</span>")),
+      "Everything in this panel is below the sign's two rows, so it never shows on the billboard."
+    ];
+    diag.innerHTML = lines.join("\n");
+  }
+  draw();
+  setInterval(draw, 1000);
+
+  // ── Helpers ──
+  function el(tag, cls) { var e = document.createElement(tag); if (cls) e.className = cls; return e; }
+  function text(e, s) { e.textContent = s; return e; }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function yes(a) { return a === "probably" ? "<span class=ok>yes</span>" : a === "maybe" ? "maybe" : "<span class=bad>no</span>"; }
+  function flag(b, word) { return b ? "<span class=ok>" + word + "</span>" : "<span class=bad>not " + word + "</span>"; }
+  function dur(ms) { var s = Math.floor(ms / 1000); return pad(Math.floor(s / 3600)) + ":" + pad(Math.floor(s / 60) % 60) + ":" + pad(s % 60); }
+  function pad(n) { return n < 10 ? "0" + n : String(n); }
+  function nyTime() {
+    try { return new Date().toLocaleTimeString("en-GB", { timeZone: DATA.timezone, hour12: false }); }
+    catch (e) { var d = new Date(); return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }
+  }
+  function nyDate() {
+    try { return new Date().toLocaleDateString("en-CA", { timeZone: DATA.timezone }); }
+    catch (e) { return new Date().toISOString().slice(0, 10); }
+  }
+  function parseQuery(q) {
+    var out = {};
+    q.replace(/^\?/, "").split("&").forEach(function (pair) {
+      if (!pair) return;
+      var i = pair.indexOf("=");
+      var k = decodeURIComponent(i < 0 ? pair : pair.slice(0, i));
+      out[k] = i < 0 ? "" : decodeURIComponent(pair.slice(i + 1).replace(/\+/g, " "));
+    });
+    return out;
+  }
+  // A path on this server only: no other site's video ever plays here.
+  function safePath(p) {
+    if (!p || p.charAt(0) !== "/" || p.charAt(1) === "/" || p.indexOf("\\") >= 0) return "";
+    return p;
+  }
+})();
+</script>
+</body>
+</html>

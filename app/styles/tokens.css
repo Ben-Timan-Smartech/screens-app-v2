@@ -371,6 +371,9 @@ html, body { background: var(--bone); }
     max-height: 100% !important;
     border-radius: 0 !important;
   }
+  /* iOS Safari zooms the whole page into any text box under 16px and
+     leaves it zoomed, which throws the layout off. */
+  input, select, textarea { font-size: 16px !important; }
 }
 
 /* Live indicator pulse — used by sidebar live-dot and dashboard on-air

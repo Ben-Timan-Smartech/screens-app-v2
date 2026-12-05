@@ -253,41 +253,191 @@ const VideoTile = ({ v, selected, onToggle, onPreview }) => {
 const canGoOnScreen = (v) => !!(v && v.mediaUrl && !v.pendingSync);
 
 // ─────────────────────────────────────────────────────────────
-// AddContentModal — popup version of the library used from the Screen
-// detail page. Shows the brand list + video grid inside a modal so the
-// user can pick content without leaving the screen they're on. On
-// confirm, appends to the target screen and closes; the screen detail
-// stays put and the playlist list updates within ~3 s on the next live
-// poll. Reuses VideoTile for visual parity with the full library page.
+// AddContentModal — the content picker used from the Screen detail page.
+// v0.2.27: a light list on every screen size (was a grid of big tiles).
+// The library is ~1,700 videos; the old grid drew every one as a tile with
+// its own generated thumbnail, blur layer and scroll observer, which froze
+// phones. Now:
+//   • rows are small and memoised, so ticking one doesn't redraw the rest;
+//   • only the first PICKER_PAGE rows are drawn, and more as you scroll;
+//   • thumbnails are the product packshot (lazy) or a plain brand block;
+//   • on a phone it fills the screen, with a brand dropdown instead of
+//     the side rail, and a 16px search box so iOS doesn't zoom in.
+// On confirm it appends to the target screen and closes; the screen
+// detail's playlist updates on the next live poll.
 // ─────────────────────────────────────────────────────────────
+const PICKER_PAGE = 50;
+
+const pickerLength = (v) => {
+  if (v.duration) return v.duration;
+  if (!v.durationSec) return null;
+  const s = Math.round(v.durationSec);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+
+const PickerThumb = React.memo(({ v }) => {
+  const [failed, setFailed] = React.useState(false);
+  const box = {
+    width: 64, height: 36, borderRadius: 4, overflow: 'hidden', flexShrink: 0,
+    display: 'flex', alignItems: 'center', justifyContent: 'center',
+  };
+  const src = !failed && (v.packshotUrl || (v.type === 'image' && v.mediaUrl) || null);
+  if (src) {
+    return (
+      <div style={{ ...box, background: v.packshotUrl ? '#fff' : '#0a0a0a' }}>
+        <img src={src} alt="" loading="lazy" decoding="async" width={64} height={36}
+          onError={() => setFailed(true)}
+          style={{ width: '100%', height: '100%', objectFit: v.packshotUrl ? 'contain' : 'cover', display: 'block' }} />
+      </div>
+    );
+  }
+  // No picture: a flat block with the brand's initials. No generated
+  // thumbnail, no blur, so a long list stays cheap to draw.
+  const initials = String(v.brand || v.title || '?').replace(/[^A-Za-z0-9 ]/g, '').trim()
+    .split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '?';
+  return (
+    <div style={{ ...box, background: 'var(--ink-9)', border: 'var(--border-faint)', boxSizing: 'border-box', color: 'var(--ink-4)', fontSize: 11, fontWeight: 500, letterSpacing: 0.5 }}>
+      {initials}
+    </div>
+  );
+});
+
+const PickerRow = React.memo(({ v, selected, disabled, onToggle, onPreview }) => {
+  const res = resolutionLabel(v);
+  const meta = [v.brand, pickerLength(v), res !== '—' ? res : null, v.sizeMb ? `${v.sizeMb} MB` : null]
+    .filter(Boolean).join(' · ');
+  const badge = { flexShrink: 0, fontSize: 9, fontWeight: 500, padding: '1px 5px', borderRadius: 3, textTransform: 'uppercase', letterSpacing: 0.4 };
+  const title = v.productLine || v.title || v.filename || '—';
+  return (
+    <div
+      role="checkbox" aria-checked={selected} aria-disabled={disabled}
+      tabIndex={disabled ? -1 : 0}
+      onClick={() => { if (!disabled) onToggle(v.id); }}
+      onKeyDown={(e) => {
+        if (disabled || (e.key !== ' ' && e.key !== 'Enter')) return;
+        e.preventDefault();
+        onToggle(v.id);
+      }}
+      style={{
+        display: 'flex', alignItems: 'center', gap: 10,
+        minHeight: 56, padding: '6px 10px',
+        borderBottom: 'var(--border-faint)',
+        background: selected ? 'var(--ink-8)' : 'transparent',
+        cursor: disabled ? 'default' : 'pointer',
+        opacity: disabled ? 0.55 : 1,
+        WebkitTapHighlightColor: 'transparent',
+      }}>
+      <div style={{
+        width: 20, height: 20, borderRadius: 4, flexShrink: 0,
+        background: selected ? 'var(--ink-0)' : 'var(--ink-10)',
+        border: selected ? 'none' : '1.5px solid var(--ink-6)',
+        color: selected ? 'var(--on-accent)' : 'transparent',
+        display: 'flex', alignItems: 'center', justifyContent: 'center',
+      }}>
+        {selected && <Icon.check size={12} />}
+      </div>
+      <PickerThumb v={v} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-1)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>
+          {v.pendingSync && (
+            <span style={{ ...badge, color: 'var(--info)', background: 'var(--info-bg)' }}
+              title="Set up in tm:rw but the file hasn't synced yet, so it can't go on a screen">Not synced yet</span>
+          )}
+          {isHeavy(v) && (
+            <span style={{ ...badge, color: 'var(--warn)', background: 'var(--warn-bg)' }}
+              title="Too heavy for the older screens. Needs re-encoding">{heavyBadge(v).replace('⚠ ', '')}</span>
+          )}
+        </div>
+        <div className="tnum" style={{ fontSize: 11, color: 'var(--ink-4)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {meta}
+        </div>
+      </div>
+      {v.mediaUrl && (
+        <button
+          type="button" title="Preview" aria-label={`Preview ${title}`}
+          onClick={(e) => { e.stopPropagation(); onPreview(v); }}
+          style={{
+            width: 36, height: 36, flexShrink: 0, borderRadius: 18,
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            background: 'transparent', color: 'var(--ink-3)', border: 'var(--border)', cursor: 'pointer',
+          }}>
+          <Icon.play size={14} />
+        </button>
+      )}
+    </div>
+  );
+});
+
 const AddContentModal = ({ targetDeviceId, targetName, onClose }) => {
   const [activeBrand, setActiveBrand] = React.useState('all');
-  const [selected, setSelected] = React.useState(new Set());
+  const [selected, setSelected] = React.useState(() => new Set());
   const [previewVideo, setPreviewVideo] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const [query, setQuery] = React.useState('');
   const [brandQuery, setBrandQuery] = React.useState('');
-  // v0.1.57: on mobile the 220 px brand rail eats most of the viewport.
-  // Collapse it to a horizontal chip strip above the video grid, and
-  // pick brands from a select dropdown instead of the side-rail list.
+  const [limit, setLimit] = React.useState(PICKER_PAGE);
+  const scrollRef = React.useRef(null);
+  const sentinelRef = React.useRef(null);
   const vp = useViewport();
   const isMobile = vp.tier === 'mobile';
+  // Typing stays responsive: the list catches up with the search box a
+  // beat later instead of re-filtering on every key press.
+  const deferredQuery = React.useDeferredValue(query);
 
   const isAll = activeBrand === 'all';
   const brand = isAll ? null : MOCK_BRANDS.find(b => b.id === activeBrand);
-  const filteredByBrand = isAll ? MOCK_VIDEOS : MOCK_VIDEOS.filter(v => v.brand === brand?.name);
-  const visibleVideos = query
-    ? filteredByBrand.filter(v => v.title.toLowerCase().includes(query.toLowerCase()))
-    : filteredByBrand;
 
-  const toggle = (id) => {
-    // Same rule as the full library: an unsynced video can't be ticked.
-    const vid = MOCK_VIDEOS.find(v => v.id === id);
-    if (vid && !canGoOnScreen(vid)) return;
-    const n = new Set(selected);
-    n.has(id) ? n.delete(id) : n.add(id);
-    setSelected(n);
-  };
+  // Lower-cased search text per video, built once per library load.
+  // MOCK_VIDEOS is refilled in place when the library reloads, so key the
+  // index on the same count + first/last id signature the loader uses.
+  const libSig = `${MOCK_VIDEOS.length}:${MOCK_VIDEOS[0]?.id || ''}:${MOCK_VIDEOS[MOCK_VIDEOS.length - 1]?.id || ''}`;
+  const indexed = React.useMemo(() => MOCK_VIDEOS.map((v) => ({
+    v,
+    hay: [v.title, v.productLine, v.product, v.brand, v.filename, v.sku]
+      .filter(Boolean).join(' ').toLowerCase(),
+  })), [libSig]);
+
+  // Every word typed has to match somewhere. Videos that can go on a screen
+  // come first; ones still waiting to sync go to the bottom.
+  const visibleVideos = React.useMemo(() => {
+    const words = deferredQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const ready = [];
+    const waiting = [];
+    for (const { v, hay } of indexed) {
+      if (brand && v.brand !== brand.name) continue;
+      if (words.length && !words.every((w) => hay.includes(w))) continue;
+      (canGoOnScreen(v) ? ready : waiting).push(v);
+    }
+    return ready.concat(waiting);
+  }, [indexed, brand, deferredQuery]);
+
+  // New brand or search: back to the top, first page only.
+  React.useEffect(() => {
+    setLimit(PICKER_PAGE);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [activeBrand, deferredQuery]);
+
+  // Draw more rows as the end of the list comes into view. Re-observing
+  // after each page means a short page that's still in view loads the next.
+  React.useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    const obs = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) setLimit((n) => n + PICKER_PAGE);
+    }, { root: scrollRef.current, rootMargin: '400px 0px' });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [limit, visibleVideos.length]);
+
+  const toggle = React.useCallback((id) => {
+    setSelected((prev) => {
+      const n = new Set(prev);
+      n.has(id) ? n.delete(id) : n.add(id);
+      return n;
+    });
+  }, []);
+  const openPreview = React.useCallback((v) => setPreviewVideo(v), []);
 
   React.useEffect(() => {
     const onKey = (e) => {
@@ -318,31 +468,45 @@ const AddContentModal = ({ targetDeviceId, targetName, onClose }) => {
     }
   };
 
+  const shown = visibleVideos.slice(0, limit);
+  const field = {
+    minHeight: isMobile ? 40 : 32, padding: '4px 10px',
+    border: 'var(--border)', borderRadius: 6,
+    background: 'var(--ink-10)', color: 'var(--ink-1)',
+    // 16px on phones: iOS zooms the whole page into anything smaller.
+    fontSize: isMobile ? 16 : 13, boxSizing: 'border-box', minWidth: 0,
+  };
+
   return (
     <div onClick={() => onClose(false)} style={{
-      position: 'absolute', inset: 0, zIndex: 30,
-      background: 'rgba(9,9,11,0.4)', backdropFilter: 'blur(2px)',
-      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24,
+      position: 'fixed', inset: 0, zIndex: 110,
+      background: 'rgba(9,9,11,0.45)',
+      display: 'flex', alignItems: isMobile ? 'stretch' : 'center', justifyContent: 'center',
+      padding: isMobile ? 0 : 24,
     }}>
-      <div onClick={(e) => e.stopPropagation()} className="scr-modal-panel" style={{
-        width: 'min(1080px, 92%)', height: 'min(720px, 90%)',
-        background: 'var(--ink-10)', borderRadius: 14, border: 'var(--border)',
-        display: 'flex', flexDirection: 'column',
-        boxShadow: '0 24px 64px rgba(9,9,11,0.24)',
-        overflow: 'hidden',
-      }}>
+      <div onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Add content"
+        className="scr-modal-panel" style={{
+          width: isMobile ? '100%' : 'min(960px, 100%)',
+          height: isMobile ? '100%' : 'min(720px, 100%)',
+          background: 'var(--ink-10)',
+          borderRadius: isMobile ? 0 : 14, border: isMobile ? 'none' : 'var(--border)',
+          display: 'flex', flexDirection: 'column',
+          boxShadow: isMobile ? 'none' : '0 24px 64px rgba(9,9,11,0.24)',
+          overflow: 'hidden',
+        }}>
         {/* Header */}
-        <div style={{ display: 'flex', alignItems: 'center', padding: '14px 20px', borderBottom: 'var(--border)' }}>
-          <div style={{ flex: 1 }}>
+        <div style={{ display: 'flex', alignItems: 'center', padding: isMobile ? '10px 8px 10px 14px' : '14px 20px', borderBottom: 'var(--border)' }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--ink-1)' }}>Add content</div>
-            <div style={{ fontSize: 12, color: 'var(--ink-4)', marginTop: 2 }}>Adding to <span style={{ fontWeight: 500, color: 'var(--ink-1)' }}>{targetName}</span></div>
+            <div style={{ fontSize: 12, color: 'var(--ink-4)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              Adding to <span style={{ fontWeight: 500, color: 'var(--ink-1)' }}>{targetName}</span>
+            </div>
           </div>
-          <Button variant="ghost" size="sm" icon={<Icon.close size={14} />} onClick={() => onClose(false)} />
+          <Button variant="ghost" size={isMobile ? 'md' : 'sm'} icon={<Icon.close size={isMobile ? 18 : 14} />} onClick={() => onClose(false)} title="Close" />
         </div>
 
-        {/* Body — split: brand rail | grid. On mobile the rail
-            collapses to a Brand <select> at the top of the grid
-            area. */}
+        {/* Body — brand rail | list on wider screens; on a phone the rail
+            becomes a dropdown above the list. */}
         <div style={{ flex: 1, display: 'flex', minHeight: 0, flexDirection: isMobile ? 'column' : 'row' }}>
           {!isMobile && (
             <div style={{ width: 220, borderRight: 'var(--border)', padding: '14px 10px', background: 'var(--ink-9)', overflow: 'auto', flexShrink: 0 }}>
@@ -367,60 +531,74 @@ const AddContentModal = ({ targetDeviceId, targetName, onClose }) => {
             </div>
           )}
 
-          <div style={{ flex: 1, minWidth: 0, overflow: 'auto', padding: isMobile ? '12px 14px 24px' : '16px 18px 24px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14, flexWrap: 'wrap' }}>
+          <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+            <div style={{
+              display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+              padding: isMobile ? '10px 12px' : '12px 16px', borderBottom: 'var(--border-faint)',
+            }}>
               {isMobile && (
-                <select
-                  value={activeBrand}
-                  onChange={(e) => setActiveBrand(e.target.value)}
-                  style={{
-                    flex: '0 0 auto', minHeight: 32, padding: '4px 10px',
-                    border: 'var(--border)', borderRadius: 6,
-                    background: 'var(--ink-10)', color: 'var(--ink-1)',
-                    fontSize: 12, maxWidth: '100%',
-                  }}
-                >
+                <select value={activeBrand} onChange={(e) => setActiveBrand(e.target.value)}
+                  aria-label="Brand" style={{ ...field, flex: '1 1 100%' }}>
                   <option value="all">All brands ({MOCK_VIDEOS.length})</option>
                   {MOCK_BRANDS.map(b => (
                     <option key={b.id} value={b.id}>{b.name} ({b.videos})</option>
                   ))}
                 </select>
               )}
-              <Input placeholder={isAll ? 'Search videos…' : `Search ${brand?.name || ''}…`} leadingIcon={<Icon.search size={13} />} size="sm" style={{ flex: 1, minWidth: 140, maxWidth: 280 }} value={query} onChange={(e) => setQuery(e.target.value)} />
-              {!isMobile && <span style={{ flex: 1 }} />}
-              <span style={{ fontSize: 12, color: 'var(--ink-4)' }}>{visibleVideos.length} video{visibleVideos.length === 1 ? '' : 's'}</span>
+              <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
+                placeholder={isAll ? 'Search videos…' : `Search ${brand?.name || ''}…`}
+                aria-label="Search videos" enterKeyHint="search"
+                style={{ ...field, flex: '1 1 160px', maxWidth: isMobile ? 'none' : 320 }} />
+              <span className="tnum" style={{ fontSize: 12, color: 'var(--ink-4)', marginLeft: isMobile ? 0 : 'auto', whiteSpace: 'nowrap' }}>
+                {visibleVideos.length} video{visibleVideos.length === 1 ? '' : 's'}
+              </span>
             </div>
-            {visibleVideos.length === 0 ? (
-              <div style={{ padding: '40px 16px', textAlign: 'center', color: 'var(--ink-4)', fontSize: 13 }}>
-                No videos match.
-              </div>
-            ) : (
-              <div style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))',
-                gap: 10,
-              }}>
-                {visibleVideos.map(v => (
-                  <VideoTile key={v.id} v={v}
-                    selected={selected.has(v.id)}
-                    onToggle={() => toggle(v.id)}
-                    onPreview={(vid) => setPreviewVideo(vid)} />
-                ))}
-              </div>
-            )}
+
+            <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflow: 'auto', WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain' }}>
+              {visibleVideos.length === 0 ? (
+                <div style={{ padding: '40px 16px', textAlign: 'center', color: 'var(--ink-4)', fontSize: 13 }}>
+                  No videos match.
+                </div>
+              ) : (
+                <>
+                  {shown.map(v => (
+                    <PickerRow key={v.id} v={v}
+                      selected={selected.has(v.id)}
+                      disabled={!canGoOnScreen(v)}
+                      onToggle={toggle}
+                      onPreview={openPreview} />
+                  ))}
+                  {shown.length < visibleVideos.length && (
+                    <div ref={sentinelRef} style={{ padding: 14, textAlign: 'center' }}>
+                      <Button variant="ghost" size="sm" onClick={() => setLimit((n) => n + PICKER_PAGE)}>
+                        Show more ({visibleVideos.length - shown.length} left)
+                      </Button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Footer — v0.1.57: drop the target name from the primary
-            button on mobile (it can easily exceed the viewport width
-            for screens like "Toronto Yorkville #2"); selection count
-            is enough. */}
-        <div style={{ padding: isMobile ? '12px 14px' : '14px 20px', borderTop: 'var(--border)', display: 'flex', alignItems: 'center', gap: 10 }}>
+        {/* Footer — the selection count is enough on a phone; the target
+            name is already in the header. */}
+        <div style={{
+          padding: isMobile ? '10px 12px' : '14px 20px',
+          paddingBottom: isMobile ? 'calc(10px + env(safe-area-inset-bottom))' : 14,
+          borderTop: 'var(--border)', display: 'flex', alignItems: 'center', gap: 10,
+        }}>
           <div style={{ flex: 1, fontSize: 12, color: 'var(--ink-4)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             <span className="tnum" style={{ color: 'var(--ink-1)', fontWeight: 500 }}>{selected.size}</span> selected
+            {selected.size > 0 && (
+              <button type="button" onClick={() => setSelected(new Set())}
+                style={{ marginLeft: 8, fontSize: 12, color: 'var(--ink-3)', background: 'none', border: 'none', padding: 0, cursor: 'pointer', textDecoration: 'underline' }}>
+                Clear
+              </button>
+            )}
           </div>
-          <Button variant="secondary" size="sm" onClick={() => onClose(false)}>Cancel</Button>
-          <Button variant="primary" size="sm" disabled={selected.size === 0 || busy} onClick={confirm} icon={<Icon.arrowR size={12} />}>
+          <Button variant="secondary" size={isMobile ? 'md' : 'sm'} onClick={() => onClose(false)}>Cancel</Button>
+          <Button variant="primary" size={isMobile ? 'md' : 'sm'} disabled={selected.size === 0 || busy} onClick={confirm} icon={<Icon.arrowR size={12} />}>
             {busy ? 'Adding…' : isMobile ? `Add${selected.size ? ` (${selected.size})` : ''}` : `Add ${selected.size} to ${targetName}`}
           </Button>
         </div>

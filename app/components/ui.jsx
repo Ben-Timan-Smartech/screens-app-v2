@@ -62,6 +62,7 @@ const Icon = {
   refresh: (p) => <I {...p} d="M13.5 8a5.5 5.5 0 11-1.6-3.9M13.5 2v2.5H11" />,
   sync: (p) => <I {...p} d="M3 7.5A5 5 0 0112 5M13 8.5A5 5 0 014 11M11.5 2.5L13 5l-2.5 1M4.5 13.5L3 11l2.5-1" />,
   store: (p) => <I {...p} d={<><path d="M2.5 6h11l-.8-3H3.3L2.5 6z"/><path d="M3 6v7h10V6"/><path d="M6 13V9h4v4"/></>} />,
+  billboard: (p) => <I {...p} d={<><rect x="1.5" y="3" width="13" height="6.5" rx="1"/><path d="M5 9.5V14M11 9.5V14M3.5 14h9"/></>} />,
   globe: (p) => <I {...p} d={<><circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.5 2 2.3 3.8 2.3 5.5S9.5 13.5 8 13.5 5.7 11.7 5.7 8 6.5 4.5 8 2.5z"/></>} />,
   device: (p) => <I {...p} d={<><rect x="3" y="2" width="10" height="12" rx="1.5"/><path d="M7 11.5h2"/></>} />,
   deviceLand: (p) => <I {...p} d={<><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M11.5 7v2"/></>} />,
@@ -234,11 +235,11 @@ const useActivity = () => {
 };
 
 // useLibrary — keeps the in-memory MOCK_VIDEOS / MOCK_BRANDS globals
-// in sync with /api/library. The CMS originally loaded library.json
-// once at page boot via a <script> tag (real-data.jsx), so a Drive
-// sync that wrote a new library.json wouldn't reflect until the user
-// reloaded the tab. This hook polls /api/library every 10s and, when
-// the response shape changes, mutates the existing arrays in place
+// in sync with /api/library. This is the only thing that loads the real
+// library into the CMS: the old boot-time seed (a generated
+// real-data.jsx <script>) is gone, so the placeholders in data.jsx are
+// what shows until the first response lands. This hook polls
+// /api/library and, when the response shape changes, mutates the existing arrays in place
 // AND increments a version counter that subscribers can return as
 // state to trigger re-renders.
 //
@@ -1454,6 +1455,15 @@ const SidebarItem = ({ icon, label, current, count, onClick, muted, liveDot }) =
   );
 };
 
+// "Beta" pill for pages still being built (the Billboard page, for now).
+const BetaTag = () => (
+  <span style={{
+    fontSize: 9.5, fontWeight: 600, letterSpacing: '0.08em', textTransform: 'uppercase',
+    padding: '1px 6px', borderRadius: 999, lineHeight: '14px',
+    color: 'var(--accent)', border: '1px solid var(--accent)', opacity: 0.9,
+  }}>Beta</span>
+);
+
 // Small group heading inside the sidebar nav — separates "Operate" work
 // (Dashboard, Content, Screens) from "Watch" work (Activity).
 const SidebarGroup = ({ label, children }) => (
@@ -1667,6 +1677,9 @@ const Sidebar = ({ current = 'dashboard', orgName = 'Smartech Group' }) => {
         )}
         {can(user, 'events.view') && (
           <SidebarItem icon={<Icon.schedule />} label="Events" current={current === 'events'} onClick={() => navigate('/events')} />
+        )}
+        {can(user, 'billboard.view') && (
+          <SidebarItem icon={<Icon.billboard />} label={<>Billboard <BetaTag /></>} current={current === 'billboard'} onClick={() => navigate('/billboard')} />
         )}
         {/* v0.1.56: Schedules hidden. The page still exists at
             /schedules for anyone who knows the URL, but it's not
@@ -1902,7 +1915,7 @@ const StatCard = ({ label, value, delta, tone, sub }) => (
 // Export all globally for cross-file use
 Object.assign(window, {
   Icon, StatusDot, Chip, Button, Input, BrandMark, Thumbnail,
-  Sidebar, SidebarItem, PageHeader, AppShell, Card, StatCard,
+  Sidebar, SidebarItem, PageHeader, AppShell, Card, StatCard, BetaTag,
   seed, brandPalettes, navigate, getRoute, useRoute, useDarkMode,
   useViewport, useDrawer,
   showToast, ToastHost, useLiveScreens, useFleet, useActivity, useLibrary, pushToScreens, sendScreenCommand, sendBulkScreenCommand, setMixSplash,

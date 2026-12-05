@@ -133,6 +133,12 @@ PERMISSIONS: dict[str, set[str]] = {
     "settings.view":   {"owner", "super_admin", "admin"},
     "settings.edit":   {"owner", "super_admin"},
 
+    # Times Square billboard. Owner only while the page is in beta (05/12/2026).
+    # When it goes live, open view wider than edit: the link Creator plays is
+    # a key, so only the people who can make a new one should see it.
+    "billboard.view":  {"owner"},
+    "billboard.edit":  {"owner"},
+
     "activity.view":   {"owner", "super_admin", "admin", "manager"},
 }
 
