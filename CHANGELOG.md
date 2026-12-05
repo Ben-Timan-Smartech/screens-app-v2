@@ -18,6 +18,23 @@ Rules:
 
 ---
 
+## v0.2.28
+
+- **Screens sleep when the store is shut.** Set a store's opening hours in the
+  CMS (store page, "Store hours and sleep"): a weekly table plus one-off dates
+  for bank holidays and late nights. Screens go black 30 minutes after closing
+  and wake 30 minutes before opening. Now and then "Sleeping. Tap to wake."
+  fades in at a different spot. Off until hours are set, store by store.
+- **Wake or sleep a whole store from the CMS.** "Wake store" for 1 hour,
+  4 hours or until the next closing; "Sleep now" until the next opening;
+  "Resume schedule" goes back to the hours. A tap on a screen wakes it until
+  10 minutes after the last touch. Events keep their screens awake.
+- **"Never sleep" per screen** for street-facing and window screens. The CMS
+  shows sleeping screens as "Asleep", not "Offline", and says which screens
+  will stay awake because their player is too old to sleep.
+- **The web player (Holt TVs) sleeps too.** It goes black on the same hours and
+  any remote button wakes it. (Server and web player, no app update.)
+
 ## v0.2.27
 
 - **Phone videos with full-range colour now get a screen copy.** Some phone

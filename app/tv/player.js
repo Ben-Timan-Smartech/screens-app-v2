@@ -25,7 +25,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'web-1.3.1';
+  var VERSION = 'web-1.4.0';
   var FLAVOR = 'web';
 
   // ── Config from the address ─────────────────────────────────────────
@@ -101,6 +101,8 @@
   var idleEl = document.getElementById('idle');
   var debugEl = document.getElementById('debug');
   var syncingEl = document.getElementById('syncing');
+  var sleepEl = document.getElementById('sleep');
+  var sleepMsgEl = document.getElementById('sleepMsg');
 
   // ── Log ring (shown in the debug readout) ───────────────────────────
   var logLines = [];
@@ -253,6 +255,7 @@
     state.syncGroup = syncGroup;
     state.audioOn = !!st.audioOn;
     state.splashUrl = st.splashUrl || null;
+    sleep.block = st.sleep || null;
     var trim = Math.max(-500, Math.min(500, Number(st.syncTrimMs) || 0));
     if (trim !== state.trimMs) { state.trimMs = trim; resetMeasure(); graceUntil = localNow() + 1500; }
 
@@ -291,13 +294,103 @@
         store('screens.lastState', JSON.stringify({
           items: st.items, revision: st.revision, syncGroup: st.syncGroup,
           playback: st.playback, rotation: st.rotation, audioOn: st.audioOn,
-          pollMode: st.pollMode, splashUrl: st.splashUrl, syncTrimMs: st.syncTrimMs
+          pollMode: st.pollMode, splashUrl: st.splashUrl, syncTrimMs: st.syncTrimMs,
+          sleep: st.sleep
         }));
       } catch (e) { /* too big for storage: fine */ }
     }
   }
 
   function sumMs(items) { return items.reduce(function (a, i) { return a + i.durMs; }, 0); }
+
+  // ── Store sleep (05/12/2026) ────────────────────────────────────────
+  // The server sends the store's awake windows for the next 8 days, so a
+  // screen that loses the network keeps to the schedule. Past the last window
+  // it stays awake. A tap or a key wakes it until 10 minutes after the last
+  // one; the CMS can wake or sleep the whole store (the override).
+  var sleep = { block: null, asleep: false, wokenUntil: 0, msgTimer: null };
+
+  function sleepDue(now) {
+    var b = sleep.block;
+    if (!b) return false;
+    if (now < sleep.wokenUntil) return false;
+    if (b.override && now < b.override.untilMs) return b.override.mode === 'sleep';
+    if (!(now < b.coverUntilMs)) return false;
+    var w = b.awakeWindows || [];
+    for (var i = 0; i < w.length; i++) {
+      if (now >= w[i][0] && now < w[i][1]) return false;
+    }
+    return true;
+  }
+
+  function sleepMessage() {
+    var b = sleep.block || {};
+    var touch = navigator.maxTouchPoints > 0 || 'ontouchstart' in window;
+    return touch ? (b.message || 'Sleeping. Tap to wake.') : (b.messageRemote || 'Sleeping. Press any button to wake.');
+  }
+
+  // Fade the line in at a new spot, hold it, fade it out, wait a few minutes.
+  function sleepMessageCycle(firstDelayMs) {
+    clearTimeout(sleep.msgTimer);
+    sleep.msgTimer = setTimeout(function () {
+      if (!sleep.asleep) return;
+      sleepMsgEl.textContent = sleepMessage();
+      sleepMsgEl.style.left = (8 + Math.random() * 54) + '%';
+      sleepMsgEl.style.top = (10 + Math.random() * 75) + '%';
+      sleepMsgEl.classList.add('show');
+      sleep.msgTimer = setTimeout(function () {
+        sleepMsgEl.classList.remove('show');
+        sleepMessageCycle(150000 + Math.random() * 90000);
+      }, 10000);
+    }, firstDelayMs);
+  }
+
+  /** Go to sleep or wake as the schedule says. True while asleep. */
+  function updateSleep() {
+    var due = sleepDue(serverNow());
+    if (due === sleep.asleep) return due;
+    sleep.asleep = due;
+    if (due) {
+      // Let go of the stream and the next video too: nothing runs overnight.
+      if (ms) msReset();
+      if (calmPhase) calmReset();
+      if (cue) forgetCue();
+      clearTimeout(nextTimer);   // a waiting loop keeps; it starts on waking
+      nextTimer = null;
+      vids.forEach(function (v) { try { v.pause(); } catch (e) { /* ignore */ } });
+      sleepEl.classList.add('on');
+      sleepMessageCycle(5000);
+      log('Asleep: store closed');
+    } else {
+      clearTimeout(sleep.msgTimer);
+      sleepMsgEl.classList.remove('show');
+      sleepEl.classList.remove('on');
+      // Pick up where the loop (or the group) is now.
+      forceSwitch = true;
+      resetMeasure();
+      graceUntil = localNow() + 1500;
+      log('Awake');
+    }
+    heartbeat();
+    return due;
+  }
+
+  /** A tap or key: wake if asleep, or keep a woken screen awake longer. */
+  function sleepInput(ev) {
+    var now = serverNow();
+    var mins = (sleep.block && sleep.block.touchWakeMin) || 10;
+    if (sleep.asleep) {
+      sleep.wokenUntil = now + mins * 60000;
+      updateSleep();
+      if (ev) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+      return true;
+    }
+    if (sleep.wokenUntil > now) sleep.wokenUntil = now + mins * 60000;
+    return false;
+  }
+  ['pointerdown', 'touchstart', 'mousedown'].forEach(function (t) {
+    document.addEventListener(t, sleepInput, { capture: true, passive: false });
+  });
 
   /** Make `loop` the one being played, from now. */
   function useLoop(loop) {
@@ -475,7 +568,10 @@
       cachedVideoIds: state.items.filter(function (i) { return isKept(i.url); }).map(function (i) { return i.id; }),
       cacheBytes: keptBytes(),
       videoReport: videoReport(),
-      sync: syncReport()
+      sync: syncReport(),
+      sleeping: sleep.asleep,
+      sleepSupport: true,
+      sleepWokenUntilMs: sleep.wokenUntil > serverNow() ? Math.round(sleep.wokenUntil) : 0
     }).catch(function () { /* the next one will try again */ });
   }
 
@@ -1633,6 +1729,7 @@
   }
 
   function tick() {
+    if (updateSleep()) return;
     var e = expected();
     var el = activeEl();
     if (el._local && el.readyState < 1 && !document.hidden && localNow() - el._openedAt > 8000) {
@@ -1792,6 +1889,9 @@
       'Server   ' + (state.online ? 'online' : 'offline' + (state.lastError ? ' (' + state.lastError + ')' : '')) +
         (registered ? '' : '  ·  not registered'),
       'Sync     ' + (state.syncGroup ? state.syncGroup : 'not in a sync group'),
+      'Sleep    ' + (!sleep.block ? 'off for this store' : sleep.asleep ? 'asleep'
+        : sleep.wokenUntil > serverNow() ? 'woken until ' + new Date(sleep.wokenUntil).toLocaleTimeString()
+        : 'awake'),
       'Clock    offset ' + (clock.offsetMs === null ? '—' : Math.round(clock.offsetMs) + ' ms') +
         '  ·  best round trip ' + (clock.bestRttMs === null ? '—' : Math.round(clock.bestRttMs) + ' ms') +
         '  ·  ' + clock.samples.length + ' samples',
@@ -1827,6 +1927,8 @@
   }
 
   document.addEventListener('keydown', function (ev) {
+    // Any key wakes a sleeping screen (and does nothing else).
+    if (sleepInput(ev)) return;
     // Enter / OK on the remote toggles the readout.
     if (ev.key === 'Enter' || ev.keyCode === 13) { debugOn = !debugOn; renderDebug(); }
   });

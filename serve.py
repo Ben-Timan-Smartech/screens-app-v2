@@ -51,6 +51,7 @@ import auth        # noqa: E402
 import video_recipe  # noqa: E402  (the shared screen video recipe; stdlib only)
 import media_copies  # noqa: E402  (screen copies in Cloud Storage; stdlib only)
 import billboard     # noqa: E402  (Times Square billboard page for SEDNA Creator; stdlib only)
+import store_sleep   # noqa: E402  (screens go black while their store is closed; stdlib only)
 
 PROJECT = Path(__file__).resolve().parent
 APP_DIR = PROJECT / "app"
@@ -616,6 +617,11 @@ CARD_LINKS_JSON = Path(os.environ.get("SCREENS_CARD_LINKS_PATH", _state_path_def
 # with a 302 to the copy in the bucket). Written only by an operator.
 MEDIA_DELIVERY_JSON = Path(os.environ.get("SCREENS_MEDIA_DELIVERY_PATH",
                                           _state_path_default("media_delivery.json")))
+# Store sleep (05/12/2026): each store's opening hours and any CMS wake/sleep.
+# {"stores": {storeId: config}, "overrides": {storeId: {mode, until, by, at}}}.
+# See store_sleep.py. Written only from the CMS, never on a poll.
+STORE_SLEEP_JSON = Path(os.environ.get("SCREENS_STORE_SLEEP_PATH",
+                                       _state_path_default("store_sleep.json")))
 # v0.2.15: what a location is. "retail" (the default, and what every store
 # saved before this had) or "office" — offices have no in-store concept.
 _STORE_KINDS = ("retail", "office")
@@ -692,6 +698,9 @@ _promotions: dict = {"entries": [], "lastActive": []}
 # own, such as a CMS upload a Drive re-scan has dropped from the library.
 _card_links: dict[str, dict] = {}
 _media_delivery: dict = {"stores": {}, "screens": {}}
+_store_sleep: dict = {"stores": {}, "overrides": {}}
+_STORE_SLEEP_CACHE: dict = {}          # storeId -> ((minute, version), state)
+_store_sleep_version = [0]             # bumped on every hours / wake / sleep change
 # v0.1.96: uploaded guided experiences (the vendored interactive/*.html aren't
 # in here — see _list_experiences). {id, name, brand, filename, sizeBytes,
 # uploadedAt, uploadedBy}
@@ -3950,6 +3959,7 @@ def _load_state_from_disk() -> None:
             (CARD_LINKS_JSON, "_card_links"),
             (MEDIA_DELIVERY_JSON, "_media_delivery"),
             (BILLBOARD_JSON, "_billboard"),
+            (STORE_SLEEP_JSON, "_store_sleep"),
         ]:
             if not path.is_file():
                 continue
@@ -3994,6 +4004,9 @@ def _load_state_from_disk() -> None:
                 elif target_name == "_media_delivery":
                     _media_delivery["stores"] = dict(raw.get("stores") or {})
                     _media_delivery["screens"] = dict(raw.get("screens") or {})
+                elif target_name == "_store_sleep":
+                    _store_sleep["stores"] = dict(raw.get("stores") or {})
+                    _store_sleep["overrides"] = dict(raw.get("overrides") or {})
                 else:
                     _sync_groups = raw
                 print(f"[state] loaded {len(raw)} entries from {path}", file=sys.stderr)
@@ -4983,6 +4996,122 @@ BUILTIN_FLOORS = ("GF", "MEZ", "TF")
 BUILTIN_TABLES = ("GF.A", "MEZ.A", "TF.A", "GF.B")   # "<floor>.<letter>"
 MULTI_CONCEPT_CITIES = ("NYC", "LDN")                 # concept only asked for here
 FLOOR_CITIES = ("NYC",)                               # floor/table only asked for here
+
+
+# ── Store sleep (05/12/2026) ─────────────────────────────────────────────
+# A store with opening hours and sleep switched on sends its screens an
+# awake-windows schedule (store_sleep.player_block); the player goes black
+# outside it. Street-facing screens opt out per screen (`neverSleep`).
+
+def _store_city(store_id: str | None) -> str | None:
+    if not store_id:
+        return None
+    for s in BUILTIN_STORES:
+        if s["id"] == store_id:
+            return s["city"]
+    cs = _custom_stores.get(store_id) if isinstance(_custom_stores, dict) else None
+    return (cs or {}).get("city") or None
+
+
+def _store_tz(store_id: str | None) -> str | None:
+    """The store's time zone (IANA name), from its city. None when the city
+    has none yet: sleep can't be switched on there."""
+    return _CITY_ZONES.get((_store_city(store_id) or "").upper())
+
+
+def _store_known(store_id: str | None) -> bool:
+    return bool(store_id) and (any(s["id"] == store_id for s in BUILTIN_STORES)
+                               or store_id in (_custom_stores or {}))
+
+
+def _store_sleep_state(store_id: str | None, now: float | None = None) -> dict | None:
+    """A store's sleep state (store_sleep.state), or None when sleep is off
+    there. Worked out at most once a minute per store, or after a change:
+    /api/state calls this on every poll."""
+    if not store_id:
+        return None
+    cfg = (_store_sleep.get("stores") or {}).get(store_id)
+    if not cfg or not cfg.get("enabled"):
+        return None
+    now = time.time() if now is None else now
+    key = (int(now // 60), _store_sleep_version[0])
+    hit = _STORE_SLEEP_CACHE.get(store_id)
+    if hit and hit[0] == key:
+        return hit[1]
+    tz = _store_tz(store_id)
+    if not tz:
+        return None
+    try:
+        st = store_sleep.state(cfg, tz, now, (_store_sleep.get("overrides") or {}).get(store_id))
+    except Exception as e:                       # never let a bad schedule break a poll
+        print(f"[sleep] {store_id}: {e}", file=sys.stderr)
+        st = None
+    _STORE_SLEEP_CACHE[store_id] = (key, st)
+    return st
+
+
+def _event_end_ts(ev: dict, now: float) -> float:
+    """When an active event that holds a screen ends. An event with no end,
+    or one running past it, keeps its screens awake two hours at a time."""
+    import datetime as _dt
+    raw = ev.get("endAt") or ""
+    try:
+        end = _dt.datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=_dt.timezone.utc)
+        ts = end.timestamp()
+    except (TypeError, ValueError):
+        ts = 0.0
+    return ts if ts > now else now + 2 * 3600
+
+
+def _sleep_block_for(device_id: str, state: dict, meta: dict, now: float) -> dict | None:
+    """The `sleep` block for this screen's /api/state, or None (awake, no
+    schedule). Must be inside _STATE_LOCK (reads events)."""
+    if state.get("neverSleep"):
+        return None
+    st = _store_sleep_state((meta.get("location") or {}).get("storeId"), now)
+    if not st:
+        return None
+    ev = _event_holding(device_id)
+    return store_sleep.player_block(st, now, _event_end_ts(ev, now) if ev else None)
+
+
+def _save_store_sleep() -> dict:
+    """Drop finished overrides, save, and invalidate the cache. Returns a
+    copy for the response. Must be inside _STATE_LOCK; the write is small and
+    only happens on a CMS edit."""
+    now = time.time()
+    ovs = _store_sleep.setdefault("overrides", {})
+    for k in [k for k, v in ovs.items() if not store_sleep.active_override(v, now)]:
+        ovs.pop(k, None)
+    _store_sleep_version[0] += 1
+    _STORE_SLEEP_CACHE.clear()
+    text = json.dumps(_store_sleep)
+    _atomic_write_text(STORE_SLEEP_JSON, text)
+    return json.loads(text)
+
+
+def _store_sleep_public(store_id: str, now: float) -> dict:
+    """One store's hours plus its state now, for the CMS."""
+    cfg = (_store_sleep.get("stores") or {}).get(store_id) or {}
+    st = _store_sleep_state(store_id, now)
+    ov = (st or {}).get("override") or store_sleep.active_override(
+        (_store_sleep.get("overrides") or {}).get(store_id), now)
+    return {
+        **cfg,
+        "city": _store_city(store_id),
+        "tz": _store_tz(store_id),
+        "state": None if not st else {
+            "asleep": st["asleep"],
+            "reason": st["reason"],
+            "untilMs": int(st["untilTs"] * 1000) if st.get("untilTs") else None,
+        },
+        "override": None if not ov else {
+            "mode": ov["mode"], "untilMs": int(ov["until"] * 1000),
+            "by": ov.get("by"), "atMs": int((ov.get("at") or 0) * 1000) or None,
+        },
+    }
 
 
 def _setup_prune(now: float) -> None:
@@ -6886,6 +7015,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         }
                     payload = {
                         "screenId":    screen_id,
+                        # Store sleep (05/12/2026): awake windows + any CMS
+                        # wake/sleep, or null when this screen never sleeps.
+                        "sleep":       _sleep_block_for(screen_id, s, screen_meta, time.time()),
                         "contentMode": s.get("contentMode") or "playlist",   # v0.2.16: "playlist" | "web"
                         "web":         web_payload,                          # v0.2.16: see above
                         "revision":    s["revision"],
@@ -7031,6 +7163,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                                   < _version_tuple(AUTO_UPDATE_MIN_APP)
                                                   else "on" if s.get("autoConfirmEnabled") else "off"),
                         "autoUpdateMinApp":      AUTO_UPDATE_MIN_APP,
+                        # Store sleep (05/12/2026): this screen opted out, and
+                        # what its store's schedule says now. `sleeping` (from
+                        # its heartbeat) is what the player is actually doing.
+                        "neverSleep":            bool(state.get("neverSleep")),
+                        "storeSleep":            (lambda st: None if not st else {
+                                                     "asleep": st["asleep"], "reason": st["reason"],
+                                                     "untilMs": int(st["untilTs"] * 1000) if st.get("untilTs") else None,
+                                                 })(_store_sleep_state((s.get("location") or {}).get("storeId"), now)),
                         "onlineThresholdSec":    int(_online_threshold_sec(pm)),
                         "liveThresholdSec":      int(_live_threshold_sec(pm)),
                         "secondsSinceHeartbeat": round(now - last, 1) if last else None,
@@ -7230,6 +7370,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"error": "unauthenticated"}, status=401)
                 return
             self._send_json(_screen_copies_status())
+            return
+
+        # Store sleep (05/12/2026): every store's opening hours and its sleep
+        # state now. GET /api/store-sleep
+        if path == "/api/store-sleep":
+            if self._require_perm("screens.view") is None:
+                return
+            now = time.time()
+            with _STATE_LOCK:
+                ids = set((_store_sleep.get("stores") or {})) | {s["id"] for s in BUILTIN_STORES} \
+                    | set(_custom_stores or {})
+                stores = {sid: _store_sleep_public(sid, now) for sid in sorted(ids)}
+            self._send_json({
+                "stores": stores,
+                "defaults": {"sleepAfterMin": store_sleep.DEFAULT_SLEEP_AFTER_MIN,
+                             "wakeBeforeMin": store_sleep.DEFAULT_WAKE_BEFORE_MIN},
+                "wakeChoicesMin": list(store_sleep.WAKE_CHOICES_MIN),
+                "touchWakeMin": store_sleep.TOUCH_WAKE_MIN,
+                "message": store_sleep.MESSAGE_TOUCH,
+                "days": list(store_sleep.DAYS),
+            })
             return
 
         # How each store / screen downloads screen copies (proxy | redirect).
@@ -8036,12 +8197,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     # v0.2.25: one line from the web player about what its
                     # video is doing (stored or streaming, frozen, why).
                     "videoReport",
+                    # Store sleep (05/12/2026): is the player black right
+                    # now, does it know how to sleep at all, and until when a
+                    # tap woke it.
+                    "sleeping", "sleepSupport", "sleepWokenUntilMs",
                 ):
                     val = body.get(key)
                     if val is None:
                         continue
-                    if key in ("screenOn", "keyguardLocked", "awakeHeld"):
+                    if key in ("screenOn", "keyguardLocked", "awakeHeld", "sleeping", "sleepSupport"):
                         val = bool(val)
+                    if key == "sleepWokenUntilMs":
+                        val = int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
                     # Belt and braces: the player already reports errors
                     # without the page URL, but strip any URL that slips
                     # into the error text so a display token can't end up
@@ -8340,6 +8507,92 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Storage plan step 2: POST /api/media-delivery
         #   { storeId | deviceId, mode: "proxy" | "redirect" | null }
         # null clears it (a screen then follows its store; a store, proxy).
+        # Store sleep (05/12/2026). POST /api/store-sleep
+        #   { storeId, enabled, week: {mon: {open, close} | null, ...},
+        #     dates: {"YYYY-MM-DD": {open, close} | {closed: true}},
+        #     sleepAfterMin?, wakeBeforeMin? }
+        if path == "/api/store-sleep":
+            actor = self._require_perm("screens.command")
+            if actor is None:
+                return
+            store_id = body.get("storeId") if isinstance(body.get("storeId"), str) else ""
+            with _STATE_LOCK:
+                known = _store_known(store_id)
+            if not known:
+                self._send_json({"error": "bad_request", "detail": "Unknown store."}, status=400)
+                return
+            try:
+                cfg = store_sleep.validate_config(body)
+            except store_sleep.Invalid as e:
+                self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
+                return
+            with _STATE_LOCK:
+                tz = _store_tz(store_id)
+            if cfg["enabled"] and not tz:
+                self._send_json({"error": "bad_request",
+                                 "detail": "This store's city has no time zone yet, so it can't sleep."}, status=400)
+                return
+            with _STATE_LOCK:
+                cfg["updatedAt"] = time.time()
+                cfg["updatedBy"] = actor.get("display_name")
+                _store_sleep.setdefault("stores", {})[store_id] = cfg
+                if not cfg["enabled"]:
+                    _store_sleep.setdefault("overrides", {}).pop(store_id, None)
+                _save_store_sleep()
+                out = _store_sleep_public(store_id, time.time())
+            _log_activity(
+                kind="settings",
+                text=f"Store hours for {store_id} saved; sleep {'on' if cfg['enabled'] else 'off'}",
+                icon="edit", who=actor.get("display_name"), target=store_id,
+            )
+            self._send_json({"ok": True, "store": out})
+            return
+
+        # POST /api/store-sleep/override
+        #   { storeId, action: "wake" | "sleep" | "resume",
+        #     minutes? (wake), untilClosing?: true (wake) }
+        # wake: for `minutes`, or until the next closing. sleep: until the next
+        # opening. resume: back to the schedule.
+        if path == "/api/store-sleep/override":
+            actor = self._require_perm("screens.command")
+            if actor is None:
+                return
+            store_id = body.get("storeId") if isinstance(body.get("storeId"), str) else ""
+            action = body.get("action")
+            now = time.time()
+            with _STATE_LOCK:
+                cfg = (_store_sleep.get("stores") or {}).get(store_id)
+                if not cfg or not cfg.get("enabled"):
+                    self._send_json({"error": "bad_request",
+                                     "detail": "Sleep isn't switched on for this store."}, status=400)
+                    return
+                ovs = _store_sleep.setdefault("overrides", {})
+                if action == "resume":
+                    ovs.pop(store_id, None)
+                else:
+                    tz = _store_tz(store_id)
+                    if not tz:
+                        self._send_json({"error": "bad_request",
+                                         "detail": "This store's city has no time zone."}, status=400)
+                        return
+                    windows = store_sleep.awake_windows(cfg, tz, now)
+                    try:
+                        until = store_sleep.override_until(
+                            action, windows, now, minutes=body.get("minutes"),
+                            until_closing=bool(body.get("untilClosing")))
+                    except store_sleep.Invalid as e:
+                        self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
+                        return
+                    ovs[store_id] = {"mode": action, "until": until,
+                                     "by": actor.get("display_name"), "at": now}
+                _save_store_sleep()
+                out = _store_sleep_public(store_id, time.time())
+            verb = {"wake": "woken", "sleep": "put to sleep", "resume": "back on its schedule"}.get(action, action)
+            _log_activity(kind="command", text=f"Store {store_id} {verb}",
+                          icon="command", who=actor.get("display_name"), target=store_id)
+            self._send_json({"ok": True, "store": out})
+            return
+
         if path == "/api/media-delivery":
             actor = self._require_perm("settings.edit")
             if actor is None:
@@ -8922,7 +9175,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # POST /api/screens/<deviceId>/location        { region?, city?, storeId?, concept?, screenCode?, floor?, table? }
         # POST /api/screens/<deviceId>/content-mode    { mode: "playlist"|"web", url?, reloadEveryMin?, pageWidth?,
         #                                                keepAwake?: "always"|"hours"|"off", awakeFrom?, awakeTo? }
-        m = re.match(r"^/api/screens/([^/]+)/(command|playlist|mix-splash|product-card|experience|tap-next|progress-bar|audio|poll-mode|low-data-mode|sync-group|sync-trim|display-mode|rotation|content-mode|name|location)$", path)
+        m = re.match(r"^/api/screens/([^/]+)/(command|playlist|mix-splash|product-card|experience|tap-next|progress-bar|audio|poll-mode|low-data-mode|sync-group|sync-trim|display-mode|rotation|content-mode|name|location|never-sleep)$", path)
         if m:
             device_id = urllib.parse.unquote(m.group(1))
             action = m.group(2)
@@ -8948,7 +9201,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # content-mode replaces everything on the screen with a live web
             # page, so it sits with the privileged actions (and, like
             # `command`, is never a tablet self-edit).
-            need = "screens.command" if action in ("command", "mix-splash", "content-mode") else "screens.push"
+            need = "screens.command" if action in ("command", "mix-splash", "content-mode", "never-sleep") else "screens.push"
             user = self._current_user()
             if user is not None:
                 if self._require_perm(need) is None:
@@ -8973,7 +9226,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 # rotation, sync group...) ends a running content test first.
                 # Otherwise the timed restore would overwrite the edit. Commands,
                 # renames and location changes don't touch playback state.
-                if action not in ("command", "name", "location"):
+                if action not in ("command", "name", "location", "never-sleep"):
                     _ps = _per_screen.get(device_id)
                     if _ps is not None and _cancel_preview_on(_ps):
                         _ps["revision"] = int(_ps.get("revision") or 0) + 1
@@ -9161,6 +9414,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     if ev is not None:
                         _save_events()
                     self._send_json({"ok": True, "mixSplash": state["mixSplash"], "heldByEvent": ev is not None})
+                    return
+                if action == "never-sleep":
+                    # Store sleep (05/12/2026): a street-facing screen keeps
+                    # playing when its store sleeps. The screen hears it on its
+                    # next poll (its sleep block becomes null).
+                    state = _ensure_screen_state(device_id)
+                    state["neverSleep"] = bool(body.get("neverSleep", False))
+                    _save_per_screen_soon()
+                    _log_activity(
+                        kind="settings",
+                        text=(f"{(_screens.get(device_id) or {}).get('name') or device_id}: "
+                              f"{'never sleeps' if state['neverSleep'] else 'sleeps with its store'}"),
+                        icon="edit",
+                        who=(user or {}).get("display_name"),
+                        target=device_id,
+                    )
+                    self._send_json({"ok": True, "neverSleep": state["neverSleep"]})
                     return
                 if action == "product-card":
                     # v0.1.86: toggle the shopper-facing product info card for

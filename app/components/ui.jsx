@@ -452,6 +452,18 @@ const setMixSplash = async (deviceId, mixSplash) => {
   return res.json();
 };
 
+// Store sleep (05/12/2026): setScreenNeverSleep — POST /api/screens/<id>/never-sleep.
+// A never-sleep screen (street-facing, a window) stays on when its store sleeps.
+const setScreenNeverSleep = async (deviceId, neverSleep) => {
+  const res = await fetch(`/api/screens/${encodeURIComponent(deviceId)}/never-sleep`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ neverSleep }),
+  });
+  if (!res.ok) throw new Error(`never-sleep failed: ${res.status}`);
+  return res.json();
+};
+
 // setScreenProductCard — POST /api/screens/<id>/product-card to flip the
 // shopper-facing on-screen product info card (product description + region
 // price, tap to expand). Off by default; only renders for videos whose tm:rw
@@ -1210,7 +1222,7 @@ const useDarkMode = () => {
 // StatusDot — semantic 8px circle
 // ─────────────────────────────────────────────────────────────
 const StatusDot = ({ status = 'online', size = 8, pulse = false }) => {
-  const color = { online: 'var(--ok-dot)', offline: 'var(--err-dot)', warn: 'var(--warn-dot)', updating: 'var(--info)' }[status];
+  const color = { online: 'var(--ok-dot)', offline: 'var(--err-dot)', warn: 'var(--warn-dot)', updating: 'var(--info)', asleep: 'var(--ink-5)' }[status];
   return (
     <span style={{
       display: 'inline-block', width: size, height: size, borderRadius: '50%',
@@ -1919,7 +1931,7 @@ Object.assign(window, {
   seed, brandPalettes, navigate, getRoute, useRoute, useDarkMode,
   useViewport, useDrawer,
   showToast, ToastHost, useLiveScreens, useFleet, useActivity, useLibrary, pushToScreens, sendScreenCommand, sendBulkScreenCommand, setMixSplash,
-  setScreenProductCard, setScreenRotation, setScreenContentMode,
+  setScreenProductCard, setScreenNeverSleep, setScreenRotation, setScreenContentMode,
   setScreenExperience, setScreenTapNext, setScreenProgressBar,
   useExperiences, uploadExperience, deleteExperience,
   setScreenAudio, setScreenPollMode, setScreenSyncGroup, setScreenDisplayMode, setScreenName, setScreenLocation, calibrateSyncGroup, setVideoDefaultUnmute, uploadVideo,

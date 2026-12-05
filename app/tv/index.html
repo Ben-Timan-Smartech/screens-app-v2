@@ -27,6 +27,13 @@
   #syncing.on svg { animation: turn 4s linear infinite; }
   #syncing svg { display: block; width: 100%; height: 100%; }
   @keyframes turn { to { transform: rotate(360deg); } }
+  /* Store sleep (05/12/2026): black over everything while the store is shut.
+     A short line fades in now and then at a different spot. */
+  #sleep { position: absolute; inset: 0; z-index: 8; background: #000; display: none; }
+  #sleep.on { display: block; }
+  #sleepMsg { position: absolute; color: rgba(255,255,255,0.5); font: 400 2.4vmin/1.3 system-ui, sans-serif;
+              opacity: 0; transition: opacity 2s; white-space: nowrap; }
+  #sleepMsg.show { opacity: 1; }
   #debug { position: fixed; left: 12px; bottom: 12px; z-index: 10; display: none; max-width: 60vw;
            background: rgba(0,0,0,0.78); color: #e8e8e8; border: 1px solid #333; border-radius: 8px;
            font: 13px/1.45 ui-monospace, "DejaVu Sans Mono", Consolas, monospace; padding: 10px 12px; white-space: pre-wrap; }
@@ -39,6 +46,7 @@
   <video id="videoB" muted playsinline preload="auto"></video>
   <img id="image" alt="">
   <div id="idle">Starting…</div>
+  <div id="sleep"><div id="sleepMsg"></div></div>
   <div id="syncing" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.3-4.3L4 8.5"/><path d="M4 4v4.5h4.5"/><path d="M4 13a8 8 0 0 0 14.3 4.3L20 15.5"/><path d="M20 20v-4.5h-4.5"/></svg></div>
 </div>
 <div id="debug"></div>
