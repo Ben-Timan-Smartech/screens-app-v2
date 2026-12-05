@@ -104,6 +104,14 @@ const liveScreenToRow = (ls) => {
                   : (currentItem?.title || null),
     brand:      ls.contentMode === 'web' ? null : (currentItem?.brand || null),
     status:     ls.online ? 'online' : 'offline',
+    // Store sleep (05/12/2026): an asleep screen still polls, so status stays
+    // 'online' and this flag says it's showing black. sleepSupport is false on
+    // players too old to sleep (they stay awake). storeSleep is the store's
+    // schedule state: { asleep, reason, untilMs } or null when sleep is off.
+    asleep:     !!(ls.online && ls.sleeping),
+    neverSleep: !!ls.neverSleep,
+    sleepSupport: !!ls.sleepSupport,
+    storeSleep: ls.storeSleep || null,
     // v0.1.60: server now emits a stricter `live` flag — true when the
     // tablet is currently polling actively (within ~1.25× its poll
     // interval). Used by ScreenDetail to decide whether commands run

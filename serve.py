@@ -5013,6 +5013,12 @@ def _store_city(store_id: str | None) -> str | None:
     return (cs or {}).get("city") or None
 
 
+def _store_tz(store_id: str | None) -> str | None:
+    """The store's time zone (IANA name), from its city. None when the city
+    has none yet: sleep can't be switched on there."""
+    return _CITY_ZONES.get((_store_city(store_id) or "").upper())
+
+
 def _store_known(store_id: str | None) -> bool:
     return bool(store_id) and (any(s["id"] == store_id for s in BUILTIN_STORES)
                                or store_id in (_custom_stores or {}))
@@ -5032,7 +5038,9 @@ def _store_sleep_state(store_id: str | None, now: float | None = None) -> dict |
     hit = _STORE_SLEEP_CACHE.get(store_id)
     if hit and hit[0] == key:
         return hit[1]
-    tz = _CITY_ZONES.get((_store_city(store_id) or "").upper())
+    tz = _store_tz(store_id)
+    if not tz:
+        return None
     try:
         st = store_sleep.state(cfg, tz, now, (_store_sleep.get("overrides") or {}).get(store_id))
     except Exception as e:                       # never let a bad schedule break a poll
@@ -5093,6 +5101,7 @@ def _store_sleep_public(store_id: str, now: float) -> dict:
     return {
         **cfg,
         "city": _store_city(store_id),
+        "tz": _store_tz(store_id),
         "state": None if not st else {
             "asleep": st["asleep"],
             "reason": st["reason"],
@@ -8518,6 +8527,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
                 return
             with _STATE_LOCK:
+                tz = _store_tz(store_id)
+            if cfg["enabled"] and not tz:
+                self._send_json({"error": "bad_request",
+                                 "detail": "This store's city has no time zone yet, so it can't sleep."}, status=400)
+                return
+            with _STATE_LOCK:
                 cfg["updatedAt"] = time.time()
                 cfg["updatedBy"] = actor.get("display_name")
                 _store_sleep.setdefault("stores", {})[store_id] = cfg
@@ -8555,7 +8570,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 if action == "resume":
                     ovs.pop(store_id, None)
                 else:
-                    tz = _CITY_ZONES.get((_store_city(store_id) or "").upper())
+                    tz = _store_tz(store_id)
                     if not tz:
                         self._send_json({"error": "bad_request",
                                          "detail": "This store's city has no time zone."}, status=400)

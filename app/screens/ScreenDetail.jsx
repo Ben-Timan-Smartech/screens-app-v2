@@ -1199,7 +1199,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
   // seen change. Pre-registration slots fall through to the "—" placeholders.
   const statusValues = hasHistory ? {
     health:        isLive
-      ? { label: 'Online', tone: 'ok' }
+      ? (lastKnown.sleeping ? { label: 'Asleep', tone: 'neutral' } : { label: 'Online', tone: 'ok' })
       : { label: 'Offline', tone: 'err' },
     lastSeen:      formatSecondsAgo(lastKnown.secondsSinceHeartbeat),
     device:        lastKnown.deviceModel || '—',
@@ -1336,6 +1336,17 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
           : (next ? 'Audio will turn on next reconnect' : 'Audio will mute on next reconnect'),
         'ok',
       );
+    } catch (e) {
+      showToast(`Failed: ${e.message}`, 'err');
+    }
+  };
+
+  // Store sleep (05/12/2026): keep this screen on when its store sleeps.
+  const handleNeverSleepToggle = async (next) => {
+    if (!targetDeviceId) return;
+    try {
+      await setScreenNeverSleep(targetDeviceId, next);
+      showToast(next ? 'This screen stays on when the store sleeps' : 'This screen sleeps with the store', 'ok');
     } catch (e) {
       showToast(`Failed: ${e.message}`, 'err');
     }
@@ -1712,9 +1723,10 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                     soon; Offline = past the online threshold. The dot
                     pulses only while live so the page reads "active"
                     at a glance. */}
-                <StatusDot status={isOnline ? 'online' : 'offline'} pulse={isLive} />
+                <StatusDot status={isOnline && lastKnown?.sleeping ? 'asleep' : isOnline ? 'online' : 'offline'} pulse={isLive && !lastKnown?.sleeping} />
                 <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>
-                  {isLive && current ? 'Now playing'
+                  {isOnline && lastKnown?.sleeping ? 'Asleep (store closed)'
+                   : isLive && current ? 'Now playing'
                    : isLive            ? 'Connected, idle'
                    : isOnline && current ? 'Last seen playing'
                    : isOnline           ? 'Online'
@@ -2086,6 +2098,26 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                 onChange={handleProgressBarToggle}
                 disabled={!canEdit}
               />
+              {/* Store sleep (05/12/2026). Street-facing and window screens stay
+                  on. Old players (no sleepSupport) stay on regardless. */}
+              {(() => {
+                const ss = hasHistory ? lastKnown.storeSleep : null;
+                const oldPlayer = hasHistory && isOnline && !lastKnown.sleepSupport;
+                const sub = ss && oldPlayer && !lastKnown.neverSleep
+                  ? "This player is too old to sleep, so it stays on. Update it to sleep with the store."
+                  : ss
+                    ? 'Stays on when the store sleeps. For street-facing and window screens.'
+                    : "Stays on when the store sleeps. Sleep isn't set up for this store yet.";
+                return (
+                  <ToggleRow
+                    label="Never sleep"
+                    sub={sub}
+                    value={hasHistory ? !!lastKnown.neverSleep : false}
+                    onChange={handleNeverSleepToggle}
+                    disabled={!canEdit || !canCommand}
+                  />
+                );
+              })()}
               <ExperienceRow
                 value={hasHistory ? (lastKnown.experienceUrl || '') : ''}
                 onChange={handleSetExperience}
