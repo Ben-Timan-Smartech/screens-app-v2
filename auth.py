@@ -133,6 +133,11 @@ PERMISSIONS: dict[str, set[str]] = {
     "settings.view":   {"owner", "super_admin", "admin"},
     "settings.edit":   {"owner", "super_admin"},
 
+    # Times Square billboard. The link Creator plays is a key, so only the
+    # people who can make a new one ever see it.
+    "billboard.view":  {"owner", "super_admin", "admin", "manager"},
+    "billboard.edit":  {"owner", "super_admin", "admin"},
+
     "activity.view":   {"owner", "super_admin", "admin", "manager"},
 }
 

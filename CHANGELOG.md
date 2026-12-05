@@ -20,6 +20,16 @@ Rules:
 
 ## v0.2.27
 
+- **Times Square billboard, first step: SEDNA Creator can play a page from
+  the CMS.** A new Billboard page in the sidebar makes a private link to add
+  in Creator as an HTML asset. For now it plays a test pattern: the sign's two
+  rows, a moving bar and a clock, so the wiring and smoothness can be checked
+  on the real board, and the player reports back what it can play. The same
+  page sets up a watcher on the Mac that runs SEDNA: one command in Terminal,
+  then every minute it reports whether SEDNA is running, the displays, free
+  disk and the clock, with a screenshot every 5 minutes. Bookings stay in the
+  Billboard Scheduler, and the CMS will read them from there rather than keep
+  a copy. (Server only, no app update.)
 - **The CMS is quick again with screen copies switched on.** Since screen
   copies went live on 04/12, the CMS opened the video library file once for
   every video each time the library loaded, and once or twice for every video
