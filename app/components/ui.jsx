@@ -1455,6 +1455,15 @@ const SidebarItem = ({ icon, label, current, count, onClick, muted, liveDot }) =
   );
 };
 
+// "Beta" pill for pages still being built (the Billboard page, for now).
+const BetaTag = () => (
+  <span style={{
+    fontSize: 9.5, fontWeight: 600, letterSpacing: '0.08em', textTransform: 'uppercase',
+    padding: '1px 6px', borderRadius: 999, lineHeight: '14px',
+    color: 'var(--accent)', border: '1px solid var(--accent)', opacity: 0.9,
+  }}>Beta</span>
+);
+
 // Small group heading inside the sidebar nav — separates "Operate" work
 // (Dashboard, Content, Screens) from "Watch" work (Activity).
 const SidebarGroup = ({ label, children }) => (
@@ -1670,7 +1679,7 @@ const Sidebar = ({ current = 'dashboard', orgName = 'Smartech Group' }) => {
           <SidebarItem icon={<Icon.schedule />} label="Events" current={current === 'events'} onClick={() => navigate('/events')} />
         )}
         {can(user, 'billboard.view') && (
-          <SidebarItem icon={<Icon.billboard />} label="Billboard" current={current === 'billboard'} onClick={() => navigate('/billboard')} />
+          <SidebarItem icon={<Icon.billboard />} label={<>Billboard <BetaTag /></>} current={current === 'billboard'} onClick={() => navigate('/billboard')} />
         )}
         {/* v0.1.56: Schedules hidden. The page still exists at
             /schedules for anyone who knows the URL, but it's not
@@ -1906,7 +1915,7 @@ const StatCard = ({ label, value, delta, tone, sub }) => (
 // Export all globally for cross-file use
 Object.assign(window, {
   Icon, StatusDot, Chip, Button, Input, BrandMark, Thumbnail,
-  Sidebar, SidebarItem, PageHeader, AppShell, Card, StatCard,
+  Sidebar, SidebarItem, PageHeader, AppShell, Card, StatCard, BetaTag,
   seed, brandPalettes, navigate, getRoute, useRoute, useDarkMode,
   useViewport, useDrawer,
   showToast, ToastHost, useLiveScreens, useFleet, useActivity, useLibrary, pushToScreens, sendScreenCommand, sendBulkScreenCommand, setMixSplash,

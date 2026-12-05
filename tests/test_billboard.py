@@ -54,6 +54,15 @@ class Pure(unittest.TestCase):
         self.assertTrue(billboard.looks_like_key(k))
         self.assertNotEqual(k, billboard.new_key())
 
+    def test_owner_only_while_in_beta(self):
+        for role in ("super_admin", "admin", "manager", "user", "viewer", "brand_partner"):
+            u = {"id": "x", "role": role, "status": "active"}
+            for perm in ("billboard.view", "billboard.edit"):
+                with self.subTest(role=role, perm=perm):
+                    self.assertFalse(auth.has_permission(u, perm))
+        for perm in ("billboard.view", "billboard.edit"):
+            self.assertTrue(auth.has_permission(dict(OWNER), perm))
+
     def test_key_matches_needs_both(self):
         self.assertFalse(billboard.key_matches("", ""))
         self.assertFalse(billboard.key_matches("", KEY))

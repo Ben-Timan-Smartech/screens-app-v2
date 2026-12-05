@@ -3,6 +3,8 @@
 // server (the private link below), so what's on the board changes from here
 // instead of over a remote desktop.
 //
+// In beta: owner only (billboard.* in auth.py) until it goes live.
+//
 // Bookings stay in the Billboard Scheduler. The CMS reads them from there and
 // keeps no copy of its own, so the two can't drift apart.
 
@@ -156,7 +158,7 @@ const Billboard = () => {
   return (
     <AppShell current="billboard">
       <PageHeader
-        title="Billboard"
+        title={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>Billboard <BetaTag /></span>}
         subtitle="Times Square. SEDNA Creator plays a page from here, so changes don't need the remote desktop."
         actions={<Button variant="secondary" size="sm" icon={<Icon.refresh size={12} />} onClick={load}>Refresh</Button>}
       />
