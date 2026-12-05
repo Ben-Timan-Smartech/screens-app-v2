@@ -20,6 +20,11 @@ Rules:
 
 ## v0.2.27
 
+- **Screens stop re-downloading an unchanged video library.** Every 5 minutes
+  each screen fetched the whole library for its staff menu, about 300 KB, even
+  when nothing had changed: about 23 GB a day across the fleet. A screen now
+  asks whether the library has changed and gets a tiny reply when it hasn't.
+  The staff menu still updates within 5 minutes of a change. (App update.)
 - **Billboard page, in beta and owner only for now.** First step to running
   the Times Square sign from the CMS. (Server only, no app update.)
 - **CMS pages stop waiting on storage.** To check who's signed in, every CMS
