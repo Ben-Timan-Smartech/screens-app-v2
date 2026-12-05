@@ -50,6 +50,7 @@ import db          # noqa: E402  (after drive_client import-guard above)
 import auth        # noqa: E402
 import video_recipe  # noqa: E402  (the shared screen video recipe; stdlib only)
 import media_copies  # noqa: E402  (screen copies in Cloud Storage; stdlib only)
+import billboard     # noqa: E402  (Times Square billboard page for SEDNA Creator; stdlib only)
 
 PROJECT = Path(__file__).resolve().parent
 APP_DIR = PROJECT / "app"
@@ -601,6 +602,10 @@ CUSTOM_STORES_JSON = Path(os.environ.get(
 TMRW_DETAILS_JSON = Path(os.environ.get("SCREENS_TMRW_DETAILS_PATH", _state_path_default("tmrw_details.json")))
 # v0.2.26: prices typed in by hand in the CMS (see _manual_prices).
 MANUAL_PRICES_JSON = Path(os.environ.get("SCREENS_MANUAL_PRICES_PATH", _state_path_default("manual_prices.json")))
+# Times Square billboard: the private link SEDNA Creator plays (see billboard.py).
+BILLBOARD_JSON = Path(os.environ.get("SCREENS_BILLBOARD_PATH", _state_path_default("billboard.json")))
+# Where the Billboard Scheduler (bookings) lives, for the CMS page's link to it.
+BILLBOARD_SCHEDULER_URL = os.environ.get("SCREENS_BILLBOARD_SCHEDULER_URL", "").strip()
 # v0.2.26: dated promotions (see _promotions).
 PROMOTIONS_JSON = Path(os.environ.get("SCREENS_PROMOTIONS_PATH", _state_path_default("promotions.json")))
 # v0.2.26: videos that show another library video's product card (see _card_links).
@@ -675,6 +680,9 @@ _screens: dict[str, dict] = {}      # deviceId -> registry (last heartbeat, devi
 _custom_stores: dict[str, dict] = {}
 # v0.2.26: media path -> {prices, products, title, brand, updatedAt, updatedBy}
 _manual_prices: dict[str, dict] = {}
+# Billboard: {feedKey, createdAt, createdBy}. Written only when someone makes
+# a new link, never on a request path.
+_billboard: dict = {}
 # v0.2.26: {"entries": [{id, source, sku, name, city, currency, start, end,
 # price, was}], "lastActive": [ids live at the last check], "v": stamp}
 _promotions: dict = {"entries": [], "lastActive": []}
@@ -3941,6 +3949,7 @@ def _load_state_from_disk() -> None:
             (PROMOTIONS_JSON, "_promotions"),
             (CARD_LINKS_JSON, "_card_links"),
             (MEDIA_DELIVERY_JSON, "_media_delivery"),
+            (BILLBOARD_JSON, "_billboard"),
         ]:
             if not path.is_file():
                 continue
@@ -3979,6 +3988,9 @@ def _load_state_from_disk() -> None:
                 elif target_name == "_card_links":
                     _card_links.clear()
                     _card_links.update(raw)
+                elif target_name == "_billboard":
+                    _billboard.clear()
+                    _billboard.update(raw)
                 elif target_name == "_media_delivery":
                     _media_delivery["stores"] = dict(raw.get("stores") or {})
                     _media_delivery["screens"] = dict(raw.get("screens") or {})
@@ -4028,6 +4040,21 @@ def _load_state_from_disk() -> None:
 import collections  # local-scope to keep the imports section above untouched
 
 _ACTIVITY_LOG: collections.deque = collections.deque(maxlen=200)
+
+# Billboard reports (see Handler._serve_billboard_report). Memory only.
+_billboard_reports: collections.deque = collections.deque(maxlen=200)
+_BILLBOARD_LOCK = threading.Lock()
+_BILLBOARD_REPORT_MAX_BYTES = 16 * 1024
+_BILLBOARD_MIN_GAP_S = 2.0
+_BILLBOARD_BEAT_LOG_EVERY_S = 15 * 60
+_billboard_last_report_at = 0.0
+_billboard_last_logged_beat = 0.0
+# The Mac watcher: last 100 check-ins and the newest screenshot, memory only.
+_billboard_watch: collections.deque = collections.deque(maxlen=100)
+_billboard_shot: dict = {"data": b"", "at": 0.0}
+_BILLBOARD_SHOT_MAX_BYTES = 3 * 1024 * 1024
+_BILLBOARD_WATCH_LOG_EVERY_S = 30 * 60
+_billboard_watch_logged: dict = {"at": 0.0, "sedna": None}
 
 
 def _log_activity(
@@ -5816,6 +5843,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         m_setup = re.match(r"^/setup(?:/([A-Za-z0-9-]{1,16}))?$", raw_path)
         if m_setup:
             self._serve_setup_page(_normalise_setup_code(m_setup.group(1) or "")); return
+        # Times Square billboard: the page SEDNA Creator plays. Public, but
+        # only at the private link (see billboard.py); anything else is 404.
+        if raw_path.startswith("/billboard/"):
+            self._serve_billboard_page(raw_path[len("/billboard/"):]); return
         super().do_GET()
 
     def do_HEAD(self) -> None:
@@ -5847,6 +5878,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0] == "/api/experiences/upload":
             self._serve_api_experience_upload()
+            return
+        m_bw = re.match(r"^/api/billboard/watcher/([A-Za-z0-9_-]{16,64})/(report|shot)$", self.path.split("?", 1)[0])
+        if m_bw:
+            if m_bw.group(2) == "shot":
+                self._serve_billboard_watch_shot(m_bw.group(1))
+            else:
+                self._serve_billboard_watch_report(m_bw.group(1))
+            return
+        m_bb = re.match(r"^/api/billboard/([A-Za-z0-9_-]{16,64})/report$", self.path.split("?", 1)[0])
+        if m_bb:
+            self._serve_billboard_report(m_bb.group(1))
             return
         if self.path.startswith("/api/"):
             self._serve_api_post()
@@ -6557,6 +6599,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 "appVersion":       APP_VERSION,
                 "latestRelease":    _release_info(),
             })
+            return
+
+        if path == "/api/billboard/watcher/shot":
+            if self._require_perm("billboard.view") is None:
+                return
+            shot = _billboard_shot.get("data") or b""
+            if not shot:
+                self._send_json({"error": "no_screenshot"}, status=404); return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(shot)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(shot)
+            return
+
+        if path == "/api/billboard":
+            user = self._require_perm("billboard.view")
+            if user is None:
+                return
+            self._send_json(self._billboard_status(user))
             return
 
         # ── Platform metrics (founders' dashboard) ───────────────
@@ -7327,6 +7390,44 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def _serve_api_post(self) -> None:
         path = self.path.split("?", 1)[0]
         body = self._read_json()
+
+        # Billboard: make (or replace) the private link Creator plays. The
+        # old link stops working straight away.
+        if path == "/api/billboard/watcher-key":
+            user = self._require_perm("billboard.edit")
+            if user is None:
+                return
+            replacing = bool(_billboard.get("watcherKey"))
+            with _STATE_LOCK:
+                _billboard.update({"watcherKey": billboard.new_key(), "watcherCreatedAt": time.time()})
+                snapshot = dict(_billboard)
+            _atomic_write_json(BILLBOARD_JSON, snapshot)
+            _log_activity("settings",
+                          "Made a new install command for the billboard Mac watcher" if replacing
+                          else "Set up the billboard Mac watcher",
+                          who=user.get("display_name"), icon="settings")
+            self._send_json(self._billboard_status(user))
+            return
+
+        if path == "/api/billboard/link":
+            user = self._require_perm("billboard.edit")
+            if user is None:
+                return
+            replacing = bool(_billboard.get("feedKey"))
+            with _STATE_LOCK:
+                _billboard.update({
+                    "feedKey":   billboard.new_key(),
+                    "createdAt": time.time(),
+                    "createdBy": user.get("display_name") or user.get("email") or "",
+                })
+                snapshot = dict(_billboard)
+            _atomic_write_json(BILLBOARD_JSON, snapshot)
+            _log_activity("settings",
+                          "Made a new billboard link (the old one stopped working)" if replacing
+                          else "Made the billboard link for SEDNA Creator",
+                          who=user.get("display_name"), icon="settings")
+            self._send_json(self._billboard_status(user))
+            return
 
         # v0.1.59: connection test for an integration secret. Calls the
         # remote API server-side so the key never leaves the CMS server
@@ -9990,6 +10091,177 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         )
         self._send_json({"ok": True})
 
+    # ── Times Square billboard ─────────────────────────────────────
+
+    def _billboard_base_url(self) -> str:
+        if auth.PUBLIC_URL:
+            return auth.PUBLIC_URL.rstrip("/")
+        host = (self.headers.get("Host") or "").strip()
+        scheme = "http" if host.startswith(("127.0.0.1", "localhost")) else "https"
+        return f"{scheme}://{host}" if host else ""
+
+    def _billboard_status(self, user: dict) -> dict:
+        """What the CMS Billboard page shows. The link itself (it IS the key)
+        only goes to people who can make a new one."""
+        key = _billboard.get("feedKey") or ""
+        can_edit = auth.has_permission(user, "billboard.edit")
+        with _BILLBOARD_LOCK:
+            reports = list(_billboard_reports)
+        recent = reports[-20:]
+        wkey = _billboard.get("watcherKey") or ""
+        with _BILLBOARD_LOCK:
+            watch = list(_billboard_watch)
+            shot_at = _billboard_shot.get("at") or None
+        base = self._billboard_base_url()
+        return {
+            "hasLink":       bool(key),
+            "link":          billboard.feed_link(self._billboard_base_url(), key) if (key and can_edit) else None,
+            "linkCreatedAt": _billboard.get("createdAt"),
+            "linkCreatedBy": _billboard.get("createdBy"),
+            "canEdit":       can_edit,
+            "layout":        billboard.LAYOUT,
+            "schedulerUrl":  BILLBOARD_SCHEDULER_URL or None,
+            "summary":       billboard.summary(reports),
+            "recent":        list(reversed(recent)),
+            "watcher": {
+                "hasKey":    bool(wkey),
+                "install":   billboard.watcher_install_command(base, wkey) if (wkey and can_edit) else None,
+                "uninstall": (billboard.watcher_install_command(base, wkey) + " -s uninstall") if (wkey and can_edit) else None,
+                "summary":   billboard.watcher_summary(watch, now=time.time()),
+                "shotAt":    shot_at if _billboard_shot.get("data") else None,
+            },
+        }
+
+    def _serve_billboard_page(self, key: str) -> None:
+        """The page SEDNA Creator plays at /billboard/<key>.
+
+        app/billboard.html with this request's data dropped in, like the phone
+        setup page. Wrong or missing key: a plain 404, no hint either way."""
+        key = key.strip("/")
+        m_w = re.match(r"^watcher/([A-Za-z0-9_-]{16,64})/install\.sh$", key)
+        if m_w:
+            self._serve_billboard_watcher_script(m_w.group(1)); return
+        if not billboard.key_matches(_billboard.get("feedKey") or "", key):
+            self.send_error(404); return
+        data = {
+            "mode":       "test",
+            "layout":     billboard.LAYOUT,
+            "timezone":   billboard.TIMEZONE,
+            "reportPath": f"/api/billboard/{key}/report",
+            "serverNow":  round(time.time() * 1000),
+        }
+        try:
+            template = (APP_DIR / "billboard.html").read_text(encoding="utf-8")
+        except OSError:
+            self.send_error(500, "Billboard page missing"); return
+        # Safe inside <script>: no "</script>" or "<!--" can be formed.
+        blob = json.dumps(data, separators=(",", ":")).replace("<", chr(92) + "u003c")   # i.e. the JSON escape for "<"
+        body = template.replace("__DATA__", blob).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_billboard_watcher_script(self, key: str) -> None:
+        """The Mac watcher's install script, with this server and the
+        watcher key filled in. Wrong key: 404."""
+        if not billboard.key_matches(_billboard.get("watcherKey") or "", key):
+            self.send_error(404); return
+        try:
+            template = (APP_DIR / "billboard-watcher.sh").read_text(encoding="utf-8")
+        except OSError:
+            self.send_error(500, "Watcher script missing"); return
+        script = billboard.watcher_script(template.replace(chr(13) + chr(10), chr(10)),
+                                          self._billboard_base_url(), key)
+        if script is None:
+            self.send_error(500, "Server address not usable"); return
+        body = script.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_billboard_watch_report(self, key: str) -> None:
+        """POST /api/billboard/watcher/<key>/report, once a minute from the
+        Mac. Memory only, plus a log line when SEDNA starts or stops and every
+        30 minutes otherwise."""
+        if not billboard.key_matches(_billboard.get("watcherKey") or "", key):
+            self._send_json({"error": "not_found"}, status=404); return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > _BILLBOARD_REPORT_MAX_BYTES:
+            self._send_json({"error": "bad_size"}, status=413); return
+        try:
+            raw = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json({"error": "bad_json"}, status=400); return
+        now = time.time()
+        report = billboard.clean_watch(raw, now=now)
+        if report is None:
+            self._send_json({"error": "bad_report"}, status=400); return
+        sedna = tuple(report.get("sedna") or [])
+        with _BILLBOARD_LOCK:
+            _billboard_watch.append(report)
+            log_it = (sedna != _billboard_watch_logged["sedna"]
+                      or now - _billboard_watch_logged["at"] > _BILLBOARD_WATCH_LOG_EVERY_S)
+            if log_it:
+                _billboard_watch_logged.update({"at": now, "sedna": sedna})
+        if log_it:
+            print(billboard.watch_log_line(report), file=sys.stderr)
+        self._send_json({"ok": True})
+
+    def _serve_billboard_watch_shot(self, key: str) -> None:
+        """POST /api/billboard/watcher/<key>/shot: a JPEG of the Mac's main
+        display, every 5 minutes. Only the newest is kept, in memory."""
+        if not billboard.key_matches(_billboard.get("watcherKey") or "", key):
+            self._send_json({"error": "not_found"}, status=404); return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > _BILLBOARD_SHOT_MAX_BYTES:
+            self._send_json({"error": "bad_size"}, status=413); return
+        data = self.rfile.read(length)
+        if not billboard.is_jpeg(data):
+            self._send_json({"error": "not_jpeg"}, status=400); return
+        with _BILLBOARD_LOCK:
+            _billboard_shot.update({"data": data, "at": time.time()})
+        self._send_json({"ok": True})
+
+    def _serve_billboard_report(self, key: str) -> None:
+        """POST /api/billboard/<key>/report: what the billboard's player said
+        about itself. Kept in memory only (last 200) plus a log line, so a
+        chatty page never writes to storage."""
+        if not billboard.key_matches(_billboard.get("feedKey") or "", key):
+            self._send_json({"error": "not_found"}, status=404); return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > _BILLBOARD_REPORT_MAX_BYTES:
+            self._send_json({"error": "bad_size"}, status=413); return
+        try:
+            raw = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json({"error": "bad_json"}, status=400); return
+        now = time.time()
+        report = billboard.clean_report(raw, now=now)
+        if report is None:
+            self._send_json({"error": "bad_report"}, status=400); return
+        global _billboard_last_report_at, _billboard_last_logged_beat
+        with _BILLBOARD_LOCK:
+            # One client (plus Creator's preview): anything faster than this
+            # is a loop gone wrong, not information.
+            if now - _billboard_last_report_at < _BILLBOARD_MIN_GAP_S and report["kind"] == "beat":
+                self._send_json({"ok": True, "kept": False}); return
+            _billboard_last_report_at = now
+            _billboard_reports.append(report)
+            log_it = report["kind"] != "beat" or now - _billboard_last_logged_beat > _BILLBOARD_BEAT_LOG_EVERY_S
+            if log_it and report["kind"] == "beat":
+                _billboard_last_logged_beat = now
+        if log_it:
+            print(billboard.log_line(report), file=sys.stderr)
+        self._send_json({"ok": True, "kept": True})
+
     def _serve_setup_page(self, code: str) -> None:
         """Phone setup page: /setup (type a code) and /setup/<code> (the QR).
 
@@ -10731,7 +11003,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # Quieter than the default stdlib log line.
     def log_message(self, fmt: str, *args) -> None:
-        sys.stderr.write(f"{self.address_string()} - {fmt % args}\n")
+        # The request line carries the path, and the billboard's path is its
+        # key: mask it so it never reaches Cloud Logging.
+        sys.stderr.write(f"{self.address_string()} - {billboard.redact(fmt % args)}\n")
 
     def handle_one_request(self) -> None:
         try:

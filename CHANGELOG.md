@@ -20,6 +20,8 @@ Rules:
 
 ## v0.2.27
 
+- **Billboard page, in beta and owner only for now.** First step to running
+  the Times Square sign from the CMS. (Server only, no app update.)
 - **CMS pages stop waiting on storage.** To check who's signed in, every CMS
   request read the users file from storage three times, and storage is slow on
   the live server. The CMS now keeps that file in memory and still picks up
