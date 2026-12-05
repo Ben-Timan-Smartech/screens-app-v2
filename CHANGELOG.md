@@ -22,6 +22,12 @@ Rules:
 
 - **Billboard page, in beta and owner only for now.** First step to running
   the Times Square sign from the CMS. (Server only, no app update.)
+- **CMS pages stop waiting on storage.** To check who's signed in, every CMS
+  request read the users file from storage three times, and storage is slow on
+  the live server. The CMS now keeps that file in memory and still picks up
+  changes within 2 seconds. Tablet log uploads no longer wait while the log
+  file is saved, which took about a quarter of a second each time. (Server
+  only, no app update.)
 - **The CMS is quick again with screen copies switched on.** Since screen
   copies went live on 04/12, the CMS opened the video library file once for
   every video each time the library loaded, and once or twice for every video
@@ -29,6 +35,14 @@ Rules:
   CMS ran flat out and every page and screen check queued for about 10 seconds.
   It now looks at the file at most every 2 seconds. Changes made in the CMS
   still show straight away. (Server only, no app update.)
+- **The CMS does less work for each screen.** Every screen downloads the video
+  library every 5 minutes for its staff menu, and the CMS rebuilt the whole
+  library for each one, about a tenth of its processor. Screens with the
+  product card on rebuilt it once per video on every playlist check, while
+  every other screen waited. The CMS now builds the library once each time it
+  changes and hands out the same copy. It also saves its screen records in a
+  compact form that's about 6 times quicker to write. (Server only, no app
+  update.)
 
 ## v0.2.26
 

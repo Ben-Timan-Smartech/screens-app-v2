@@ -5,16 +5,22 @@ Both users AND sessions are persisted to a single JSON file at
 $SCREENS_USERS_PATH (defaults to /data/users.json on Cloud Run,
 ./users.json locally).
 
-Every read re-loads the file from disk; every write read-modify-writes
-under a process-level lock and atomically replaces the file via
-write-temp-then-rename. We deliberately do NOT keep a long-lived
-in-memory cache: with Cloud Run rolling revisions and (occasionally)
-serving from more than one container instance during deploys, a cache
-populated at startup can miss writes made by a sibling container, and
-the user bounces back to the login screen with a "valid" cookie whose
-session is absent from the local cache. Re-reading on every call costs
-a few KB of disk I/O per request — fine at our scale, and FUSE caches
-the bytes locally between reads.
+Every write read-modify-writes under a process-level lock and atomically
+replaces the file via write-temp-then-rename, starting from a fresh read.
+
+Reads come from the file's text kept in memory, re-checked against the
+file at most every _RECHECK_SECS (05/12/2026). Re-reading on every call
+looked cheap, but in prod the file is a gcsfuse-mounted GCS object and every
+CMS request read it three times (session, user, touch): most of the 630 ms
+the screens list took. A long-lived cache populated at startup is still
+wrong (during a deploy two container instances can serve, and one can miss
+the other's writes), so:
+  - our own writes update the copy at once;
+  - a write made by a sibling shows within _RECHECK_SECS;
+  - a session token we don't know triggers a fresh read before we say no,
+    so a sign-in on the sibling never bounces back to the login screen;
+  - every write starts from a fresh read, so it can't undo a sibling's.
+Each read still parses the text, so callers get their own dicts to change.
 
 Why not SQLite: tried. Cloud Storage FUSE doesn't honour SQLite's
 locking + journal lifecycle reliably. JSON write-temp-then-rename is
@@ -55,15 +61,47 @@ def _empty() -> dict:
     return {"users": [], "sessions": {}}
 
 
-def _load_data() -> dict:
-    """Read the JSON file fresh on every call. Returns a dict with
-    "users" (list) and "sessions" (dict) keys, both always present.
-    Corrupt / missing files are treated as empty."""
-    if not USERS_PATH.exists():
+# How often a read looks at the file for a change made by another instance.
+_RECHECK_SECS = 2.0
+_cache: dict = {"path": None, "sig": None, "text": None, "checkedAt": 0.0}
+
+
+def _file_text(fresh: bool = False) -> str | None:
+    """The file's text, from memory unless it may have changed. `fresh`
+    looks at the file now. None when the file is missing or unreadable.
+    Caller must hold _lock."""
+    now = time.monotonic()
+    if (not fresh and _cache["path"] == USERS_PATH and _cache["sig"] is not None
+            and now - _cache["checkedAt"] < _RECHECK_SECS):
+        return _cache["text"]
+    try:
+        st = USERS_PATH.stat()
+    except OSError:
+        _cache.update({"path": USERS_PATH, "sig": None, "text": None, "checkedAt": now})
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    if _cache["path"] != USERS_PATH or _cache["sig"] != sig or _cache["text"] is None:
+        try:
+            text = USERS_PATH.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        _cache.update({"path": USERS_PATH, "sig": sig, "text": text})
+    _cache["checkedAt"] = now
+    return _cache["text"]
+
+
+def _load_data(fresh: bool = False) -> dict:
+    """The users file as a dict with "users" (list) and "sessions" (dict)
+    keys, both always present. A new dict on every call. `fresh` looks at
+    the file now instead of trusting the copy in memory; every
+    read-modify-write passes it. Corrupt / missing files are treated as
+    empty. Caller must hold _lock."""
+    text = _file_text(fresh)
+    if text is None:
         return _empty()
     try:
-        raw = json.loads(USERS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw = json.loads(text)
+    except json.JSONDecodeError:
         return _empty()
     if not isinstance(raw, dict):
         return _empty()
@@ -82,6 +120,12 @@ def _save_data(data: dict) -> None:
     tmp = USERS_PATH.with_suffix(USERS_PATH.suffix + ".tmp")
     tmp.write_text(payload, encoding="utf-8")
     tmp.replace(USERS_PATH)
+    try:
+        st = USERS_PATH.stat()
+        _cache.update({"path": USERS_PATH, "sig": (st.st_mtime_ns, st.st_size),
+                       "text": payload, "checkedAt": time.monotonic()})
+    except OSError:
+        _cache.update({"sig": None, "text": None})
 
 
 def init() -> None:
@@ -123,7 +167,7 @@ def has_role(role: str) -> bool:
 
 def insert_user(user: dict) -> None:
     with _lock:
-        data = _load_data()
+        data = _load_data(fresh=True)
         data["users"].append(dict(user))
         _save_data(data)
 
@@ -133,7 +177,7 @@ def update_user(user_id: str, patch: dict) -> dict | None:
     are skipped (treated as "don't touch"). Returns updated user, or
     None if not found."""
     with _lock:
-        data = _load_data()
+        data = _load_data(fresh=True)
         for u in data["users"]:
             if u.get("id") == user_id:
                 for k, v in patch.items():
@@ -147,7 +191,7 @@ def update_user(user_id: str, patch: dict) -> dict | None:
 
 def delete_user(user_id: str) -> bool:
     with _lock:
-        data = _load_data()
+        data = _load_data(fresh=True)
         before = len(data["users"])
         data["users"] = [u for u in data["users"] if u.get("id") != user_id]
         if len(data["users"]) == before:
@@ -163,7 +207,7 @@ def delete_user(user_id: str) -> bool:
 def insert_session(token: str, user_id: str, ttl_seconds: int, user_agent: str | None = None) -> None:
     now = int(time.time())
     with _lock:
-        data = _load_data()
+        data = _load_data(fresh=True)
         data["sessions"][token] = {
             "user_id":      user_id,
             "created_at":   now,
@@ -183,8 +227,13 @@ def get_session(token: str) -> dict | None:
         data = _load_data()
         s = data["sessions"].get(token)
         if not s:
-            return None
+            # Maybe signed in just now on another instance (see the top).
+            data = _load_data(fresh=True)
+            s = data["sessions"].get(token)
+            if not s:
+                return None
         if int(s.get("expires_at", 0)) < int(time.time()):
+            data = _load_data(fresh=True)
             data["sessions"].pop(token, None)
             _save_data(data)
             return None
@@ -216,26 +265,29 @@ def touch_session(token: str) -> None:
     just not at the cost of an object mutation per request."""
     now = int(time.time())
     with _lock:
-        data = _load_data()
-        s = data["sessions"].get(token)
+        s = _load_data()["sessions"].get(token)
         if not s:
             return
         if now - int(s.get("last_seen_at") or 0) < _TOUCH_MIN_INTERVAL_SEC:
             return          # already fresh enough — skip the write entirely
+        data = _load_data(fresh=True)
+        s = data["sessions"].get(token)
+        if not s:
+            return
         s["last_seen_at"] = now
         _save_data(data)
 
 
 def delete_session(token: str) -> None:
     with _lock:
-        data = _load_data()
+        data = _load_data(fresh=True)
         if data["sessions"].pop(token, None) is not None:
             _save_data(data)
 
 
 def delete_sessions_for_user(user_id: str) -> None:
     with _lock:
-        data = _load_data()
+        data = _load_data(fresh=True)
         before = len(data["sessions"])
         data["sessions"] = {
             t: s for t, s in data["sessions"].items()

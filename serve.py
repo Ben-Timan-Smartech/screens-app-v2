@@ -21,6 +21,7 @@ import html
 import http.server
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -1164,7 +1165,7 @@ def _atomic_write_json(path: Path, data: object) -> None:
     should instead use the coalesced *_soon variants, which hand the write to
     the background flusher (see _flush_state_loop) so it never runs under the
     lock."""
-    _atomic_write_text(path, json.dumps(data, indent=2))
+    _atomic_write_text(path, json.dumps(data))
 
 
 def _save_per_screen() -> None:
@@ -1252,14 +1253,17 @@ def _flush_state_loop() -> None:
         try:
             per_screen_text = None
             screens_text = None
+            # Compact, not indent=2: an indent makes json use its pure-Python
+            # encoder, about 6x slower, and this runs under the lock every
+            # request waits on (screens.json was ~400 KB on 05/12/2026).
             with _STATE_LOCK:
                 if _per_screen_dirty:
-                    per_screen_text = json.dumps(_per_screen, indent=2)
+                    per_screen_text = json.dumps(_per_screen)
                     _per_screen_dirty = False
                 # _screens stays throttled: lastHeartbeat churns on every beat and
                 # the object must stay under the GCS per-object write cap.
                 if _screens_dirty and (time.monotonic() - _screens_flushed_at) >= _SCREENS_FLUSH_SEC:
-                    screens_text = json.dumps(_screens, indent=2)
+                    screens_text = json.dumps(_screens)
                     _screens_dirty = False
                     _screens_flushed_at = time.monotonic()
             # Disk I/O with the lock released. Thread-id-tagged temp files (see
@@ -1270,6 +1274,80 @@ def _flush_state_loop() -> None:
                 _atomic_write_text(SCREENS_JSON, screens_text)
         except Exception as e:
             print(f"[state] flush loop error: {e}", file=sys.stderr)
+
+
+# 05/12/2026: each tablet log upload appended to <logs>/<deviceId>.jsonl
+# while the tablet waited. On Cloud Run that's a gcsfuse file, and an append
+# re-uploads the whole object (up to 2 MB) when it's closed: about 256 ms per
+# upload. The handler now queues the lines and answers at once; one writer
+# thread appends them, in order, usually within a fraction of a second.
+_DEVICE_LOG_QUEUE: "queue.Queue[tuple[Path, bytes]]" = queue.Queue(maxsize=5000)
+_DEVICE_LOG_WRITER: dict = {"thread": None}
+_DEVICE_LOG_WRITER_LOCK = threading.Lock()
+_DEVICE_LOG_MAX_BYTES = 2 * 1024 * 1024    # past this, keep the newest 1 MB
+
+
+def _append_device_log(target: Path, data: bytes) -> None:
+    """Append to one device's log file, trimming it to the newest 1 MB once
+    it passes 2 MB so a flapping tablet can't fill the disk."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        if target.is_file() and target.stat().st_size > _DEVICE_LOG_MAX_BYTES:
+            with open(target, "rb") as f:
+                f.seek(-1024 * 1024, os.SEEK_END)
+                tail = f.read()
+            # Drop the partial first line.
+            nl = tail.find(b"\n")
+            if nl >= 0:
+                tail = tail[nl + 1:]
+            with open(target, "wb") as f:
+                f.write(tail)
+    except Exception:
+        # Trimming is best-effort; the append below still happens.
+        pass
+    with open(target, "ab") as f:
+        f.write(data)
+
+
+def _device_log_writer_loop() -> None:
+    """Background daemon: write queued tablet log lines, one append per file
+    for whatever has arrived since the last pass."""
+    while True:
+        batch: dict[Path, list[bytes]] = {}
+        target, data = _DEVICE_LOG_QUEUE.get()
+        batch.setdefault(target, []).append(data)
+        while True:
+            try:
+                target, data = _DEVICE_LOG_QUEUE.get_nowait()
+            except queue.Empty:
+                break
+            batch.setdefault(target, []).append(data)
+        for target, chunks in batch.items():
+            try:
+                _append_device_log(target, b"".join(chunks))
+            except Exception as e:
+                print(f"[logs] couldn't write a tablet log batch: {type(e).__name__}: {e}", file=sys.stderr)
+            finally:
+                for _ in chunks:
+                    _DEVICE_LOG_QUEUE.task_done()
+
+
+def _queue_device_log(target: Path, data: bytes) -> None:
+    """Hand tablet log lines to the writer thread (started on first use)."""
+    if not data:
+        return
+    if _DEVICE_LOG_WRITER["thread"] is None:
+        with _DEVICE_LOG_WRITER_LOCK:
+            if _DEVICE_LOG_WRITER["thread"] is None:
+                t = threading.Thread(target=_device_log_writer_loop, daemon=True, name="device-log-writer")
+                t.start()
+                _DEVICE_LOG_WRITER["thread"] = t
+    try:
+        _DEVICE_LOG_QUEUE.put_nowait((target, data))
+    except queue.Full:
+        # Storage has stalled for a long while. These are diagnostics, not
+        # state: drop the batch rather than tie up request threads.
+        print("[logs] tablet log queue full, dropped a batch", file=sys.stderr)
 
 
 def _save_custom_stores() -> None:
@@ -2922,9 +3000,10 @@ def _tmrw_build_videos_locked(rows: list) -> None:
     print(f"[tmrwvideos] {total} assigned video(s) across {len(by_brand)} brand(s) from tm:rw", file=sys.stderr)
 
 
-def _library_with_logos() -> tuple[dict, str]:
-    """Library payload enriched with tm:rw data. Returns (data, etag).
-    Never mutates the shared library cache — builds a fresh dict.
+def _build_library_payload() -> dict:
+    """Library payload enriched with tm:rw data. Builds a fresh dict and
+    never changes the shared library cache. Callers go through
+    _library_payload, which builds this once per change.
 
     Per brand: `logoUrl` (case-insensitive name match).
     Per video: `tmrwAssigned` (bool — tm:rw knows this file as an
@@ -2933,8 +3012,9 @@ def _library_with_logos() -> tuple[dict, str]:
     name for grouping). Unmatched videos get tmrwAssigned=false so the
     CMS can bucket them as orphans.
 
-    ETag folds in the logo + videos map hashes so a tm:rw refresh
-    invalidates client caches without waiting for a Drive re-sync."""
+    The ETag (see _library_payload) comes from the finished payload, so a
+    tm:rw refresh invalidates client caches without waiting for a Drive
+    re-sync."""
     data = _load_library()
     logos = _brand_logo_map()
     vids = _tmrw_videos_map()
@@ -3121,9 +3201,7 @@ def _library_with_logos() -> tuple[dict, str]:
         out["brands"] = brands_out
 
     # Screen copies: the size and dimensions a screen actually downloads.
-    copies_tag = ""
     if _COPY_MAP is not None and isinstance(out.get("videos"), list):
-        copies_tag = f"-c{_COPY_MAP.version}"
         overlaid = []
         for v in out["videos"]:
             did = _drive_id_from_media(v.get("mediaUrl")) if v.get("type", "video") == "video" else None
@@ -3138,12 +3216,62 @@ def _library_with_logos() -> tuple[dict, str]:
                     v["width"], v["height"] = rec["width"], rec["height"]
             overlaid.append(v)
         out["videos"] = overlaid
+    return out
 
-    etag = (
-        f'"lib-{int(_LIBRARY_CACHE.get("mtime") or 0)}'
-        f'-{_BRAND_LOGO_CACHE["hash"]}-{_TMRW_VIDEOS_CACHE["hash"]}{copies_tag}"'
-    )
-    return out, etag
+
+# 05/12/2026: every screen pulls /api/library every 5 minutes for the staff
+# menu (about 0.9 a second across the fleet), and each pull rebuilt the whole
+# payload: about a tenth of the CMS's one CPU, and while it ran every other
+# request waited for the interpreter. Product-card screens rebuilt it once per
+# playlist item on every /api/state, inside _STATE_LOCK. The payload only
+# changes when one of its inputs does, so it's built once per change and the
+# same copy (already serialised and gzipped) is handed to everyone.
+_LIBRARY_PAYLOAD: dict = {"key": None, "data": None, "etag": None, "raw": b"", "gzip": None}
+_LIBRARY_PAYLOAD_LOCK = threading.Lock()
+
+
+def _library_payload_key() -> tuple:
+    """What the payload is built from: the library file (its reload count),
+    the tm:rw logo + videos maps (content hashes) and the screen-copies map.
+    Cheap: every part is already cached."""
+    lib = _load_library()
+    _brand_logo_map()
+    _tmrw_videos_map()
+    # A missing library file gives a fresh empty dict, not the cached one.
+    gen = _LIBRARY_CACHE.get("gen") if lib is _LIBRARY_CACHE.get("data") else -1
+    copies = (_COPY_MAP, _COPY_MAP.version) if _COPY_MAP is not None else None
+    return (gen, _BRAND_LOGO_CACHE["hash"], _TMRW_VIDEOS_CACHE["hash"], copies)
+
+
+def _library_payload() -> dict:
+    """The built /api/library payload: {"data", "etag", "raw", "gzip"}.
+    Shared by every caller, so nothing may change it. The ETag is a hash of
+    the bytes, so it moves exactly when the content does and survives a
+    restart."""
+    global _LIBRARY_PAYLOAD
+    key = _library_payload_key()
+    p = _LIBRARY_PAYLOAD
+    if p["key"] == key:
+        return p
+    with _LIBRARY_PAYLOAD_LOCK:
+        if _LIBRARY_PAYLOAD["key"] == key:   # built by another thread while we waited
+            return _LIBRARY_PAYLOAD
+        import gzip as _gzip
+        import hashlib
+        data = _build_library_payload()
+        raw = json.dumps(data).encode("utf-8")
+        p = {"key": key, "data": data, "raw": raw,
+             "etag": f'"lib-{hashlib.sha1(raw).hexdigest()[:20]}"',
+             "gzip": _gzip.compress(raw, compresslevel=5)}
+        _LIBRARY_PAYLOAD = p
+    return p
+
+
+def _library_with_logos() -> tuple[dict, str]:
+    """(payload, etag) for the enriched library. The dict is shared: read it,
+    never change it."""
+    p = _library_payload()
+    return p["data"], p["etag"]
 
 
 # v0.1.86: card data for the shopper-facing product card — the tm:rw-enriched
@@ -4621,7 +4749,7 @@ def _compute_playback(items: list, group_id: str, current_revision: int, now: fl
 # Also indexed by Drive file ID so /media/<id> can answer size/mimetype
 # requests without a redundant Drive API call (Drive throttles those
 # aggressively when tablets + CMS all stream concurrently after a scan).
-_LIBRARY_CACHE: dict = {"mtime": 0.0, "data": None, "by_drive_id": None, "checkedAt": 0.0}
+_LIBRARY_CACHE: dict = {"mtime": 0.0, "data": None, "by_drive_id": None, "checkedAt": 0.0, "gen": 0}
 
 # How often to look at library.json for a newer version. On Cloud Run /data is
 # a gcsfuse mount, where one look costs about 0.1 ms of the CMS's single CPU.
@@ -4664,6 +4792,9 @@ def _load_library() -> dict:
         _LIBRARY_CACHE["data"] = data
         _LIBRARY_CACHE["by_drive_id"] = index
         _LIBRARY_CACHE["mtime"] = mtime
+        # Moves on every reload, so the built /api/library payload (see
+        # _library_payload) knows the file changed, even within one second.
+        _LIBRARY_CACHE["gen"] = _LIBRARY_CACHE.get("gen", 0) + 1
     _LIBRARY_CACHE["checkedAt"] = now
     return _LIBRARY_CACHE["data"]
 
@@ -5882,7 +6013,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         status: int = 200,
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
-        body = json.dumps(payload).encode("utf-8")
+        self._send_json_body(json.dumps(payload).encode("utf-8"), None, status, extra_headers)
+
+    def _send_json_body(
+        self,
+        body: bytes,
+        gzipped: bytes | None = None,
+        status: int = 200,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        """Send JSON that's already serialised. `gzipped` is the same body
+        already compressed (the built library keeps one), else it's done here."""
         # v0.1.20: gzip JSON responses over ~4 KB when the client
         # accepts it. The /api/library response is the biggest by far
         # (~450 kB raw on a typical fleet) and was the slow path the
@@ -5891,14 +6032,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # to ~80 kB. Smaller responses skip compression because the
         # CPU + header overhead isn't worth it.
         accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
-        gzipped = False
-        if len(body) > 4096 and "gzip" in accept_enc:
-            import gzip as _gzip
-            body = _gzip.compress(body, compresslevel=5)
-            gzipped = True
+        use_gzip = len(body) > 4096 and "gzip" in accept_enc
+        if use_gzip:
+            if gzipped is None:
+                import gzip as _gzip
+                gzipped = _gzip.compress(body, compresslevel=5)
+            body = gzipped
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        if gzipped:
+        if use_gzip:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
@@ -7112,7 +7254,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # v0.1.63: brands enriched with tm:rw logoUrl; the ETag
             # folds in the logo-map hash so a logo refresh also
             # invalidates client caches.
-            data, etag = _library_with_logos()
+            # Built once per change (see _library_payload), so a poll costs
+            # a lookup, not a rebuild.
+            lib_payload = _library_payload()
+            etag = lib_payload["etag"]
             if self.headers.get("If-None-Match") == etag:
                 self.send_response(304)
                 self.send_header("ETag", etag)
@@ -7120,7 +7265,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._cors_headers()
                 self.end_headers()
                 return
-            self._send_json(data, extra_headers=[("ETag", etag)])
+            self._send_json_body(lib_payload["raw"], lib_payload["gzip"],
+                                 extra_headers=[("ETag", etag)])
             return
 
         if path == "/api/experiences":
@@ -7985,43 +8131,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             entries = body.get("entries")
             if not isinstance(entries, list) or not entries:
                 self._send_json({"ok": True, "wrote": 0}); return
-            LOGS_DIR.mkdir(parents=True, exist_ok=True)
             target = LOGS_DIR / f"{safe_dev}.jsonl"
-            # Trim if the file is over 2 MB — keep the tail. .jsonl
-            # files don't have nested structure, so we can rebuild
-            # the last N kB cheaply.
-            try:
-                if target.is_file() and target.stat().st_size > 2 * 1024 * 1024:
-                    with open(target, "rb") as f:
-                        f.seek(-1024 * 1024, os.SEEK_END)
-                        tail = f.read()
-                    # Drop the partial first line.
-                    nl = tail.find(b"\n")
-                    if nl >= 0:
-                        tail = tail[nl + 1:]
-                    with open(target, "wb") as f:
-                        f.write(tail)
-            except Exception:
-                # Trimming is best-effort; if it fails the next write
-                # still appends and we'll just have a bigger file.
-                pass
             app_version = body.get("appVersion") or "unknown"
-            with open(target, "ab") as f:
-                for e in entries:
-                    if not isinstance(e, dict):
-                        continue
-                    record = {
-                        "deviceId":   device_id,
-                        "appVersion": app_version,
-                        "time":       e.get("time"),
-                        "level":      e.get("level"),
-                        "tag":        e.get("tag"),
-                        "message":    e.get("message"),
-                    }
-                    if e.get("cause"):
-                        record["cause"] = e.get("cause")
-                    f.write(json.dumps(record).encode("utf-8"))
-                    f.write(b"\n")
+            lines = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                record = {
+                    "deviceId":   device_id,
+                    "appVersion": app_version,
+                    "time":       e.get("time"),
+                    "level":      e.get("level"),
+                    "tag":        e.get("tag"),
+                    "message":    e.get("message"),
+                }
+                if e.get("cause"):
+                    record["cause"] = e.get("cause")
+                lines.append(json.dumps(record).encode("utf-8") + b"\n")
+            # Written by a background thread: on gcsfuse an append
+            # re-uploads the whole file (up to 2 MB), about 256 ms that the
+            # tablet used to wait for. See _queue_device_log.
+            _queue_device_log(target, b"".join(lines))
             self._send_json({"ok": True, "wrote": len(entries)})
             return
 
