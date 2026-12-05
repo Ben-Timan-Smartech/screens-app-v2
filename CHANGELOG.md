@@ -27,6 +27,14 @@ Rules:
   CMS ran flat out and every page and screen check queued for about 10 seconds.
   It now looks at the file at most every 2 seconds. Changes made in the CMS
   still show straight away. (Server only, no app update.)
+- **The CMS does less work for each screen.** Every screen downloads the video
+  library every 5 minutes for its staff menu, and the CMS rebuilt the whole
+  library for each one, about a tenth of its processor. Screens with the
+  product card on rebuilt it once per video on every playlist check, while
+  every other screen waited. The CMS now builds the library once each time it
+  changes and hands out the same copy. It also saves its screen records in a
+  compact form that's about 6 times quicker to write. (Server only, no app
+  update.)
 
 ## v0.2.26
 
