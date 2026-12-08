@@ -39,6 +39,7 @@ FULL_OUTPUTS_KEEP = 20           # full outputs kept in memory per PC
 AUDIT_KEEP = 200                 # audit entries kept per PC
 AUDIT_SHOWN = 50                 # entries the CMS gets
 PENDING_KEEP = 3                 # distinct pending keys kept per PC
+PENDING_SHOW_SEC = 600           # a pending key not seen for this long is dropped
 SHOT_MAX_BYTES = 600 * 1024
 RESULT_WAIT_MAX_SEC = 70
 SAVE_EVERY_SEC = 10
@@ -177,6 +178,11 @@ class ConsoleHub:
             d = self._devices[device_id] = _Device()
         return d
 
+    @staticmethod
+    def _drop_stale_pending(d: _Device, now: float) -> None:
+        for h in [h for h, r in d.pending.items() if now - r["lastSeen"] > PENDING_SHOW_SEC]:
+            del d.pending[h]
+
     def _paired(self, device_id: str, key: str) -> bool:
         pair = self._pairs.get(device_id)
         return bool(pair) and secrets.compare_digest(pair["keyHash"], key_hash(key))
@@ -200,13 +206,14 @@ class ConsoleHub:
         now = time.time() if now is None else now
         with self._cond:
             d = self._dev(device_id)
-            d.last_poll = now
-            d.app_version = (app_version or "")[:32]
+            version = (app_version or "")[:32]
             h = key_hash(key)
             pair = self._pairs.get(device_id)
             if not pair or not secrets.compare_digest(pair["keyHash"], h):
+                # Only the allowed key counts as the PC being online.
+                self._drop_stale_pending(d, now)
                 req = d.pending.get(h) or {"requestedAt": now}
-                req["appVersion"] = d.app_version
+                req["appVersion"] = version
                 req["lastSeen"] = now
                 d.pending[h] = req
                 if len(d.pending) > PENDING_KEEP:
@@ -214,7 +221,8 @@ class ConsoleHub:
                     for k in oldest[:len(d.pending) - PENDING_KEEP]:
                         d.pending.pop(k, None)
                 return {"status": "pending", "fingerprint": fingerprint(h), "next": IDLE_NEXT_SEC}
-            d.pending.clear()
+            d.last_poll = now
+            d.app_version = version
             is_open = lambda: d.viewer_until > time.time()  # noqa: E731
             if (not d.queue and wait > 0 and d.viewer_until > now
                     and self._held < MAX_HELD_POLLS):
@@ -300,6 +308,7 @@ class ConsoleHub:
             if watch:
                 d.viewer_until = now + VIEWER_TTL_SEC
             pair = self._pairs.get(device_id)
+            self._drop_stale_pending(d, now)
             entries = list(reversed((self._audit.get(device_id) or [])[-AUDIT_SHOWN:]))
             return {
                 "deviceId": device_id,

@@ -93,6 +93,23 @@ class Pairing(unittest.TestCase):
         # The other key is still only a request.
         self.assertEqual(hub.poll(PC, OTHER, "0.1.0", 0)["status"], "pending")
 
+    def test_only_the_allowed_key_counts_as_online(self):
+        hub = paired_hub()
+        t = 1_000_000.0
+        hub.poll(PC, KEY, "0.1.0", 0, now=t)
+        # A second key polls for hours; the allowed PC stays as last seen.
+        hub.poll(PC, OTHER, "9.9.9", 0, now=t + 3600)
+        view = hub.view(PC, False, now=t + 3600)
+        self.assertEqual((view["online"], view["lastPollAt"], view["appVersion"]),
+                         (False, t, "0.1.0"))
+        self.assertEqual([p["fingerprint"] for p in view["pending"]], [fp(OTHER)])
+        # The allowed PC polling doesn't hide the request...
+        hub.poll(PC, KEY, "0.1.0", 0, now=t + 3601)
+        self.assertEqual(len(hub.view(PC, False, now=t + 3601)["pending"]), 1)
+        # ...but one not seen for 10 minutes goes.
+        view = hub.view(PC, False, now=t + 3600 + pc_console.PENDING_SHOW_SEC + 1)
+        self.assertEqual(view["pending"], [])
+
     def test_forget_stops_commands(self):
         hub = paired_hub()
         entry, _ = hub.enqueue(PC, {"kind": "check", "check": "logs"}, "Ben")

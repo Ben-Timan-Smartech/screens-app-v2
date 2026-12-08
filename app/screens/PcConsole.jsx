@@ -119,7 +119,7 @@ const PcConsoleCard = ({ deviceId, screenName }) => {
           </div>
           {state.pending?.length > 0 && (
             <div style={{ ...hint, color: 'var(--warn)' }}>
-              Another key is asking for this PC (code {state.pending.map((p) => p.fingerprint).join(', ')}). Ignore it unless the PC's app was reinstalled.
+              Another key is asking for this PC (code {state.pending.map((p) => p.fingerprint).join(', ')}). Ignore it unless the PC's app was reinstalled. If it was, switch off, then allow the new code.
             </div>
           )}
         </>
@@ -224,7 +224,7 @@ const PcConsoleModal = ({ deviceId, screenName, onClose }) => {
             <StatusDot status={online ? 'online' : 'offline'} />
             {!state ? 'Connecting…' : online ? 'Online' : `Offline, last checked in ${pcConsoleAgo(state.lastPollAt)}`}
           </span>
-          <Button variant="ghost" size="sm" icon={<Icon.close size={14} />} onClick={onClose} />
+          <Button variant="ghost" size="sm" title="Close" icon={<Icon.close size={14} />} onClick={onClose} />
         </div>
 
         <div style={{ flex: 1, display: 'grid', gridTemplateColumns: 'minmax(0, 1.25fr) minmax(0, 1fr)', minHeight: 0 }}>
