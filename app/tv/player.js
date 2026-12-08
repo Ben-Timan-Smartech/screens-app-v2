@@ -25,8 +25,34 @@
 (function () {
   'use strict';
 
-  var VERSION = 'web-1.3.1';
+  var VERSION = 'web-1.3.2';
   var FLAVOR = 'web';
+
+  // ── On a Windows PC ─────────────────────────────────────────────────
+  // tm:rw Screens for Windows shows this page full screen on the in-store
+  // PCs and sets __TMRW_WINDOWS__ before it loads: the app version, Windows
+  // edition, graphics card and when Windows started. The player reports that
+  // to the CMS, and hands Reboot, Restart player and Update to the app, which
+  // can do what a web page can't.
+  var PC = window.__TMRW_WINDOWS__ || null;
+
+  function pcReport() {
+    if (!PC) return undefined;
+    var booted = Number(PC.bootedAt) || 0;
+    return {
+      app: String(PC.app || ''),
+      edition: String(PC.edition || ''),
+      gpu: String(PC.gpu || ''),
+      uptimeSec: booted ? Math.max(0, Math.round((Date.now() - booted) / 1000)) : null
+    };
+  }
+
+  // 'reboot' | 'restartApp' | 'checkUpdate'. Rejects off a PC.
+  function askPc(action) {
+    var ipc = window.__TAURI_INTERNALS__;
+    if (!PC || !ipc || typeof ipc.invoke !== 'function') return Promise.reject(new Error('not on a PC'));
+    return ipc.invoke('player_host', { action: action });
+  }
 
   // ── Config from the address ─────────────────────────────────────────
   // Built-in stores (mirrors LocationTaxonomy). A store missing here still
@@ -162,7 +188,7 @@
     var w = Math.round(screen.width * (window.devicePixelRatio || 1));
     var h = Math.round(screen.height * (window.devicePixelRatio || 1));
     var ua = navigator.userAgent || '';
-    var model = /Tizen/i.test(ua) ? 'Samsung Tizen' : 'Web browser';
+    var model = PC ? 'Windows PC' : /Tizen/i.test(ua) ? 'Samsung Tizen' : 'Web browser';
     var m = ua.match(/Tizen\s*([\d.]+)/i);
     if (m) model += ' ' + m[1];
     var c = ua.match(/Chrome\/(\d+)/);
@@ -337,6 +363,19 @@
       case 'reboot':
       case 'restartPlayer':
       case 'update':
+        if (PC) {
+          // The app restarts the PC or itself, or checks for a newer app.
+          // If it can't (a PC restarted minutes ago, say), reload instead.
+          var action = cmd === 'reboot' ? 'reboot' : cmd === 'restartPlayer' ? 'restartApp' : 'checkUpdate';
+          askPc(action).then(function (r) {
+            log('PC: ' + r);
+            if (cmd === 'update') setTimeout(function () { location.reload(); }, 300);
+          }, function (e) {
+            log('PC did not ' + action + ': ' + (e && e.message || e));
+            setTimeout(function () { location.reload(); }, 300);
+          });
+          break;
+        }
         // A web page can't reboot the panel; a full reload is the closest
         // and also picks up a newer version of this player.
         setTimeout(function () { location.reload(); }, 300);
@@ -475,7 +514,8 @@
       cachedVideoIds: state.items.filter(function (i) { return isKept(i.url); }).map(function (i) { return i.id; }),
       cacheBytes: keptBytes(),
       videoReport: videoReport(),
-      sync: syncReport()
+      sync: syncReport(),
+      windows: pcReport()
     }).catch(function () { /* the next one will try again */ });
   }
 
@@ -485,7 +525,8 @@
   // first time. A video that isn't here yet streams. The service worker keeps
   // the page itself, for a start with no network.
   var MEDIA_CACHE = 'screens-media-v1';
-  var MAX_LOCAL_BYTES = 400 * 1024 * 1024;
+  // A PC has room for far more than a TV.
+  var MAX_LOCAL_BYTES = (PC ? 2048 : 400) * 1024 * 1024;
   var kept = {};              // absolute url -> {state, src, bytes, tries, retryAt}
   var keepBusy = false;
   var swState = 'not supported';
@@ -1821,6 +1862,7 @@
       'Display  ' + (function () { var i = screenInfo(); return i.screenWidth + '×' + i.screenHeight + ' ' + i.orientation; })() +
         '  ·  rotation ' + state.rotation + '°',
       'Agent    ' + navigator.userAgent,
+      PC ? 'PC       tm:rw Screens for Windows ' + PC.app + '  ·  ' + PC.edition + '  ·  ' + PC.gpu : '',
       ''
     ].concat(logLines);
     debugEl.textContent = lines.join('\n');

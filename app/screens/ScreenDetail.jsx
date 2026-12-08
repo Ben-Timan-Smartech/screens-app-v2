@@ -785,6 +785,14 @@ const formatSecondsAgo = (s) => {
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
   return `${Math.round(s / 3600)} hr ago`;
 };
+// How long a PC has been running: "3 days 4 hr", "5 hr 12 min", "8 min".
+const formatUptime = (s) => {
+  if (s == null) return '—';
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  if (d) return `${d} day${d === 1 ? '' : 's'} ${h} hr`;
+  if (h) return `${h} hr ${m} min`;
+  return `${m} min`;
+};
 
 // v0.1.74: device-logs viewer. Shows the per-device log stream the server
 // already stores (GET /api/logs?deviceId=) and lets the operator request
@@ -1218,13 +1226,26 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       ? `${formatBytes(lastKnown.cacheBytes)} cached`
       : '—',
     free:          lastKnown.freeStorageBytes != null ? formatBytes(lastKnown.freeStorageBytes) : '—',
-    appVersion:    lastKnown.appVersion ? `v${lastKnown.appVersion}` : '—',
+    // Web players name their version "web-1.3.2", so no "v" in front.
+    appVersion:    lastKnown.appVersion
+      ? (String(lastKnown.appVersion).startsWith('web-') ? lastKnown.appVersion : `v${lastKnown.appVersion}`)
+      : '—',
     revision:      `rev ${lastKnown.currentRevision || 0}`,
     // v0.2.16: reported by v0.2.16+ players — "—" until the screen updates.
     android:       lastKnown.androidVersion
       ? `Android ${lastKnown.androidVersion}${lastKnown.androidSdk ? ` · API ${lastKnown.androidSdk}` : ''}`
       : '—',
     webView:       webViewLabel(lastKnown) || '—',
+    // A PC running tm:rw Screens for Windows reports these instead of
+    // Android and WebView. Uptime only while it's checking in.
+    pc:            lastKnown.windows ? {
+      edition: lastKnown.windows.edition || '—',
+      gpu:     lastKnown.windows.gpu || '—',
+      app:     `v${lastKnown.windows.app}`,
+      uptime:  isLive && lastKnown.windows.uptimeSec != null
+        ? formatUptime(lastKnown.windows.uptimeSec + (lastKnown.secondsSinceHeartbeat || 0))
+        : '—',
+    } : null,
     // v0.2.22: only screens that can finish an update unattended get
     // automatic (overnight) updates.
     autoUpdate:    lastKnown.autoUpdate === 'on'
@@ -1239,7 +1260,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
     device: 'Pending registration',
     tier: '—', orientation: screen.orient || '—',
     storage: '—', free: '—', appVersion: '—', revision: '—',
-    android: '—', webView: '—',
+    android: '—', webView: '—', pc: null,
     autoUpdate: { label: '—' },
   };
 
@@ -1971,10 +1992,21 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                 <StatusLine label="Orientation" value={statusValues.orientation} />
                 <StatusLine label="Cache" value={statusValues.storage} mono />
                 <StatusLine label="Free disk" value={statusValues.free} mono />
-                <StatusLine label="App version" value={statusValues.appVersion} mono />
+                {statusValues.pc && <StatusLine label="Windows app" value={statusValues.pc.app} mono />}
+                <StatusLine label={statusValues.pc ? 'Web player' : 'App version'} value={statusValues.appVersion} mono />
                 <StatusLine label="Auto-update" value={statusValues.autoUpdate.label} tone={statusValues.autoUpdate.tone} />
-                <StatusLine label="Android" value={statusValues.android} mono />
-                <StatusLine label="WebView" value={statusValues.webView} mono />
+                {statusValues.pc ? (
+                  <>
+                    <StatusLine label="Windows" value={statusValues.pc.edition} />
+                    <StatusLine label="Graphics" value={statusValues.pc.gpu} />
+                    <StatusLine label="Up for" value={statusValues.pc.uptime} mono />
+                  </>
+                ) : (
+                  <>
+                    <StatusLine label="Android" value={statusValues.android} mono />
+                    <StatusLine label="WebView" value={statusValues.webView} mono />
+                  </>
+                )}
                 <StatusLine label="Playlist" value={statusValues.revision} mono />
               </div>
             </CollapsibleCard>
