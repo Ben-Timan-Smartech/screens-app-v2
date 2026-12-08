@@ -51,6 +51,7 @@ import auth        # noqa: E402
 import video_recipe  # noqa: E402  (the shared screen video recipe; stdlib only)
 import media_copies  # noqa: E402  (screen copies in Cloud Storage; stdlib only)
 import billboard     # noqa: E402  (Times Square billboard page for SEDNA Creator; stdlib only)
+import pc_console    # noqa: E402  (remote console for in-store Windows PCs; stdlib only)
 
 PROJECT = Path(__file__).resolve().parent
 APP_DIR = PROJECT / "app"
@@ -706,6 +707,12 @@ SYNC_GROUPS_JSON = Path(os.environ.get(
     "SCREENS_SYNC_GROUPS_PATH",
     _state_path_default("sync_groups.json"),
 ))
+# Remote console for in-store Windows PCs: pairings and the audit log (see
+# pc_console.py). Written by its own background thread, never on a request.
+CONSOLE_JSON = Path(os.environ.get(
+    "SCREENS_CONSOLE_PATH",
+    _state_path_default("console.json"),
+))
 # v0.1.38: stores added from the CMS Locations tab. Built-ins live in
 # the static taxonomy on both clients (app/components/data.jsx and
 # LocationTaxonomy.kt) so the picker has a default if /api/stores is
@@ -779,6 +786,14 @@ BIND = "0.0.0.0"   # Listen on all interfaces so the tablet can reach us on LAN.
 # Dashboard). Set on the Cloud Run service; the same value goes on the
 # dashboard side. Empty = the endpoint is closed (every request 401s).
 METRICS_KEY = os.environ.get("METRICS_KEY", "")
+
+# Operator key for the PC remote console: lets Claude sessions use the console
+# without a CMS browser session. Set on the Cloud Run service only, never in
+# code; change or remove it to revoke. Shorter than 32 characters = off.
+OPERATOR_KEY = os.environ.get("SCREENS_OPERATOR_KEY", "").strip()
+if len(OPERATOR_KEY) < 32:
+    OPERATOR_KEY = ""
+_console = pc_console.ConsoleHub()
 
 RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
 
@@ -1390,6 +1405,19 @@ def _flush_state_loop() -> None:
                 _atomic_write_text(SCREENS_JSON, screens_text)
         except Exception as e:
             print(f"[state] flush loop error: {e}", file=sys.stderr)
+
+
+def _console_save_loop() -> None:
+    """Background daemon: write the console's pairings and audit log when they
+    change, at most every pc_console.SAVE_EVERY_SEC, with no lock held."""
+    while True:
+        time.sleep(pc_console.SAVE_EVERY_SEC)
+        try:
+            text = _console.dump_if_dirty()
+            if text is not None:
+                _atomic_write_text(CONSOLE_JSON, text)
+        except Exception as e:
+            print(f"[console] save error: {e}", file=sys.stderr)
 
 
 # 05/12/2026: each tablet log upload appended to <logs>/<deviceId>.jsonl
@@ -6012,6 +6040,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             else:
                 self._serve_billboard_watch_report(m_bw.group(1))
             return
+        if self.path.split("?", 1)[0] == "/api/console/screenshot":
+            self._serve_console_screenshot_upload()
+            return
         m_bb = re.match(r"^/api/billboard/([A-Za-z0-9_-]{16,64})/report$", self.path.split("?", 1)[0])
         if m_bb:
             self._serve_billboard_report(m_bb.group(1))
@@ -6201,6 +6232,51 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"error": "forbidden", "need": perm}, status=403)
             return None
         return user
+
+    def _console_actor(self, *, people_only: bool = False) -> str | None:
+        """Who is using a PC's remote console: a CMS user with console.use
+        (Owner, Super Admin) or, unless people_only, the operator key sent as
+        "Authorization: Bearer <key>". Sends 401/403 and returns None otherwise."""
+        authz = self.headers.get("Authorization") or ""
+        if not people_only and OPERATOR_KEY and authz.startswith("Bearer "):
+            if hmac.compare_digest(authz[7:].strip().encode("utf-8"), OPERATOR_KEY.encode("utf-8")):
+                return "Operator key"
+            self._send_json({"error": "bad_operator_key"}, status=401)
+            return None
+        user = self._require_perm("console.use")
+        if user is None:
+            return None
+        return user.get("display_name") or user.get("email") or "?"
+
+    def _console_known(self, device_id: str) -> bool:
+        """True for a registered screen; otherwise sends 404."""
+        with _STATE_LOCK:
+            known = device_id in _screens
+        if not known:
+            self._send_json({"error": "unknown_screen"}, status=404)
+        return known
+
+    def _serve_console_screenshot_upload(self) -> None:
+        """POST /api/console/screenshot?deviceId=<id>: a JPEG from the PC's app
+        while someone has the Console panel open. Only the newest is kept, in
+        memory. 409 tells the app the panel has closed."""
+        params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        device_id = (params.get("deviceId") or [""])[0]
+        key = self.headers.get("X-Console-Key") or ""
+        length = int(self.headers.get("Content-Length") or 0)
+        if not device_id or not pc_console.valid_key(key):
+            self._send_json({"error": "bad_request"}, status=400); return
+        if length <= 0 or length > pc_console.SHOT_MAX_BYTES:
+            self._send_json({"error": "bad_size"}, status=413); return
+        data = self.rfile.read(length)
+        if not pc_console.is_jpeg(data):
+            self._send_json({"error": "not_jpeg"}, status=400); return
+        why = _console.screenshot(device_id, key, data)
+        if why == "not_paired":
+            self._send_json({"error": "not_paired"}, status=403); return
+        if why == "closed":
+            self._send_json({"error": "closed"}, status=409); return
+        self._send_json({"ok": True})
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
@@ -6702,6 +6778,38 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/time":
             self._send_json({"nowMs": round(time.time() * 1000, 1)},
                             extra_headers=[("Cache-Control", "no-store")])
+            return
+
+        # PC remote console, CMS side (see pc_console.py). ?watch=1 marks the
+        # panel open, which makes the PC hold a request (commands land in about
+        # a second) and send a screenshot every few seconds.
+        m_con = re.match(r"^/api/console/([A-Za-z0-9._:-]{1,120})(?:/(screenshot|output/([0-9a-f]{12})))?$", path)
+        if m_con:
+            if self._console_actor() is None:
+                return
+            device_id = m_con.group(1)
+            if not self._console_known(device_id):
+                return
+            if m_con.group(2) == "screenshot":
+                shot, _at = _console.latest_shot(device_id)
+                if not shot:
+                    self._send_json({"error": "no_screenshot"}, status=404); return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(shot)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(shot)
+                return
+            if m_con.group(3):
+                out = _console.full_output(device_id, m_con.group(3))
+                if out is None:
+                    self._send_json({"error": "unknown_id"}, status=404); return
+                self._send_json({"output": out}, extra_headers=[("Cache-Control", "no-store")])
+                return
+            view = _console.view(device_id, (params.get("watch") or [""])[0] == "1")
+            view["operatorKey"] = bool(OPERATOR_KEY)
+            self._send_json(view, extra_headers=[("Cache-Control", "no-store")])
             return
 
         # Phone setup: what the phone page shows for a code, as JSON (the page
@@ -7516,6 +7624,79 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def _serve_api_post(self) -> None:
         path = self.path.split("?", 1)[0]
         body = self._read_json()
+
+        # PC remote console, the PC's side (see pc_console.py). The app proves
+        # itself with its console key, which a person allows once in the CMS.
+        if path in ("/api/console/poll", "/api/console/result"):
+            device_id = body.get("deviceId")
+            key = self.headers.get("X-Console-Key") or ""
+            if not isinstance(device_id, str) or not device_id or not pc_console.valid_key(key):
+                self._send_json({"error": "bad_request"}, status=400); return
+            with _STATE_LOCK:
+                known = device_id in _screens
+            if not known:
+                self._send_json({"error": "not_registered"}, status=404); return
+            if path == "/api/console/poll":
+                try:
+                    wait = max(0.0, min(float(body.get("waitSec") or 0), pc_console.POLL_HOLD_SEC))
+                except (TypeError, ValueError):
+                    wait = 0.0
+                answer = _console.poll(device_id, key, str(body.get("appVersion") or ""), wait)
+                self._send_json(answer, extra_headers=[("Cache-Control", "no-store")])
+                return
+            ok, err = _console.result(device_id, key, body)
+            if not ok:
+                self._send_json({"error": err}, status=403 if err == "not_paired" else 400); return
+            self._send_json({"ok": True})
+            return
+
+        # PC remote console, CMS side: run something, or allow / forget the
+        # PC's console key (people only: the operator key can't pair).
+        m_con = re.match(r"^/api/console/([A-Za-z0-9._:-]{1,120})/(run|pairing)$", path)
+        if m_con:
+            device_id, what = m_con.group(1), m_con.group(2)
+            who = self._console_actor(people_only=(what == "pairing"))
+            if who is None:
+                return
+            if not self._console_known(device_id):
+                return
+            with _STATE_LOCK:
+                screen_name = (_screens.get(device_id) or {}).get("name") or device_id
+            if what == "run":
+                spec, err = pc_console.clean_spec(body)
+                if err:
+                    self._send_json({"error": "bad_command", "detail": err}, status=400); return
+                entry, err = _console.enqueue(device_id, spec, who)
+                if err:
+                    self._send_json({"error": err}, status=409); return
+                label = spec.get("check") or spec.get("action") or f"PowerShell ({len(spec.get('command') or '')} chars)"
+                print(f"[console] {screen_name}: {spec['kind']} {label} by {who}", file=sys.stderr)
+                try:
+                    wait = float(body.get("waitSec") or 0)
+                except (TypeError, ValueError):
+                    wait = 0.0
+                if wait > 0:
+                    entry = _console.wait_result(device_id, entry["id"], wait) or entry
+                self._send_json({"ok": True, "entry": entry})
+                return
+            action = body.get("action")
+            if action == "allow":
+                done, err = _console.allow(device_id, str(body.get("fingerprint") or ""), who)
+                if err:
+                    self._send_json({"error": err}, status=409); return
+                _log_activity(kind="settings", text=f"Allowed the remote console on {screen_name} (code {done['fingerprint']})",
+                              who=who, icon="check", tone="ok", target=device_id)
+                self._send_json({"ok": True, **done})
+                return
+            if action == "forget":
+                if not _console.forget(device_id, who):
+                    self._send_json({"error": "not_paired"}, status=409); return
+                _log_activity(kind="settings", text=f"Switched off the remote console on {screen_name}",
+                              who=who, icon="close", target=device_id)
+                self._send_json({"ok": True})
+                return
+            self._send_json({"error": "bad_action"}, status=400)
+            return
 
         # Billboard: make (or replace) the private link Creator plays. The
         # old link stops working straight away.
@@ -11275,6 +11456,13 @@ def main() -> None:
     # gcsfuse write can't stall polls or self-edit/toggle POSTs (which is what
     # made rotation changes fail to stick under load).
     threading.Thread(target=_flush_state_loop, daemon=True).start()
+    # PC remote console: load pairings + audit log, then save in the background.
+    try:
+        if CONSOLE_JSON.exists():
+            _console.load(CONSOLE_JSON.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"[console] couldn't load {CONSOLE_JSON}: {e}", file=sys.stderr)
+    threading.Thread(target=_console_save_loop, daemon=True).start()
     # Storage plan step 2: load the screen-copy records now and every 5 min.
     if _COPY_MAP is not None:
         _COPY_MAP.start()
