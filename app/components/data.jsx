@@ -90,6 +90,8 @@ const liveScreenToRow = (ls) => {
     name:       (ls.nameSetByOperator && ls.name) ? ls.name
                   : (loc.screenCode || ls.name || 'Unnamed screen'),
     appVersion: ls.appVersion || null,
+    // A PC running tm:rw Screens for Windows: {app, edition, gpu, uptimeSec}.
+    windows:    ls.windows || null,
     // v0.2.22: 'on' | 'off' (accessibility setting off) | 'old' (player too
     // old to finish an update unattended). Only 'on' gets automatic updates.
     autoUpdate: ls.autoUpdate || 'old',

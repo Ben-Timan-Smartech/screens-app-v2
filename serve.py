@@ -160,12 +160,12 @@ def _github_urlopen(url: str, *, accept: str = "application/vnd.github+json", ti
         raise last_exc
 
 
-def _fetch_latest_release() -> dict | None:
+def _fetch_latest_release(repo: str = GITHUB_RELEASES_REPO) -> dict | None:
     """Hit GitHub's API for the latest release. Returns the parsed JSON
     or None on any error. Errors are swallowed because the consumers
     (login page, player) both have graceful "release info unavailable"
     paths — they should never crash because GitHub is briefly slow."""
-    url = f"https://api.github.com/repos/{GITHUB_RELEASES_REPO}/releases/latest"
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
     try:
         with _github_urlopen(url, timeout=8) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -296,6 +296,122 @@ def _release_info() -> dict:
         _release_cache["data"] = info
         _release_cache["fetched_at"] = now
     return info
+
+
+# ── tm:rw Screens for Windows releases ──────────────────────────────────
+# The in-store PCs run tm:rw Screens for Windows, built and signed in its own
+# repo. /win, /win/latest.json and /win/download/<version> pass its newest
+# *published* release through, the way /apk does for the player. The repo is
+# private, so SCREENS_GITHUB_TOKEN needs read access to its releases.
+WIN_RELEASES_REPO = os.environ.get(
+    "SCREENS_WIN_RELEASES_REPO",
+    "Ben-Timan-Smartech/tmrw-screens-windows",
+)
+_win_release_cache: dict = {"data": None, "fetched_at": 0.0}
+
+
+def _read_release_asset(repo: str, asset_id, limit: int = 64 * 1024) -> str | None:
+    """A small release asset (an update signature) as text, or None."""
+    url = f"https://api.github.com/repos/{repo}/releases/assets/{asset_id}"
+    try:
+        with _github_urlopen(url, accept="application/octet-stream", timeout=15) as resp:
+            return resp.read(limit).decode("utf-8").strip() or None
+    except Exception as e:
+        print(f"[win-release] asset {asset_id} fetch failed: {e}", file=sys.stderr)
+        return None
+
+
+def _win_release_from(raw: dict, read_asset) -> dict | None:
+    """{version, notes, pubDate, signature, installerId, installerName,
+    installerSize} from a GitHub release; {} when it isn't a usable Windows
+    release (no installer, or no signature for it); None when its signature
+    couldn't be read just now."""
+    tag = raw.get("tag_name") or ""
+    version = tag[1:] if tag.startswith("v") else tag
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return {}
+    assets = raw.get("assets") or []
+    installer = next((a for a in assets
+                      if (a.get("name") or "").lower().endswith("-setup.exe")), None)
+    if not installer:
+        return {}
+    sig = next((a for a in assets if a.get("name") == installer["name"] + ".sig"), None)
+    if not sig:
+        return {}
+    signature = read_asset(WIN_RELEASES_REPO, sig["id"])
+    if not signature:
+        return None
+    return {
+        "version":       version,
+        "notes":         raw.get("body") or "",
+        "pubDate":       raw.get("published_at"),
+        "signature":     signature,
+        "installerId":   installer.get("id"),
+        "installerName": installer["name"],
+        "installerSize": installer.get("size"),
+    }
+
+
+def _win_release() -> dict | None:
+    """The newest published Windows release (see _win_release_from). {} when
+    GitHub answered but has no usable release yet; None when it couldn't be
+    reached (or the token can't see the repo). Cached for
+    RELEASE_CACHE_TTL seconds; failures aren't cached."""
+    now = time.time()
+    with _release_cache_lock:
+        c = _win_release_cache
+        if c["data"] is not None and now - c["fetched_at"] < RELEASE_CACHE_TTL:
+            return c["data"]
+    raw = _fetch_latest_release(WIN_RELEASES_REPO)
+    if raw is None:
+        return None
+    info = _win_release_from(raw, _read_release_asset)
+    if info is None:
+        return None
+    with _release_cache_lock:
+        _win_release_cache["data"] = info
+        _win_release_cache["fetched_at"] = now
+    return info
+
+
+def _win_manifest(info: dict, base_url: str) -> dict:
+    """The answer to a PC's update check, in the Tauri updater's format. The
+    app installs it only if the signature matches its built-in key."""
+    out = {
+        "version": info["version"],
+        "notes": info.get("notes") or "",
+        "platforms": {
+            "windows-x86_64": {
+                "signature": info["signature"],
+                "url": f"{base_url}/win/download/{info['version']}",
+            },
+        },
+    }
+    if info.get("pubDate"):
+        out["pub_date"] = info["pubDate"]
+    return out
+
+
+def _clean_windows_report(val) -> dict | None:
+    """What a PC running tm:rw Screens for Windows says about itself in its
+    heartbeat: app version, Windows edition, graphics card, uptime. Short
+    strings and a number only, so nothing else lands on the screen record."""
+    if not isinstance(val, dict):
+        return None
+
+    def text(key: str, most: int) -> str | None:
+        v = val.get(key)
+        if isinstance(v, bool) or not isinstance(v, (str, int, float)):
+            return None
+        v = re.sub(r"\s+", " ", str(v)).strip()
+        return v[:most] or None
+
+    up = val.get("uptimeSec")
+    uptime = (int(up) if isinstance(up, (int, float)) and not isinstance(up, bool)
+              and 0 <= up < 10 ** 9 else None)
+    out = {"app": text("app", 32), "edition": text("edition", 80),
+           "gpu": text("gpu", 200), "uptimeSec": uptime}
+    return out if out["app"] else None
 
 
 # v0.2.22: automatic (overnight) updates only go to screens that can finish
@@ -450,7 +566,7 @@ _DOWNLOAD_PAGE_PATHS = ("/d", "/download", "/install")
 # The only routes the short host serves: the public, sign-in-free install page
 # and APK downloads (matched in any case). Everything else is sent to the main
 # host, where Google sign-in and the session cookie work.
-_SHORT_HOST_PATHS = _DOWNLOAD_PAGE_PATHS + ("/apk", "/apk/legacy", "/apk/modern")
+_SHORT_HOST_PATHS = _DOWNLOAD_PAGE_PATHS + ("/apk", "/apk/legacy", "/apk/modern", "/win")
 
 
 def _short_host() -> str:
@@ -5829,6 +5945,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._serve_release_download("legacy"); return
         if low_path == "/apk/modern":
             self._serve_release_download("modern"); return
+        # tm:rw Screens for Windows: /win is the newest installer (to install
+        # a PC by hand), /win/latest.json the PCs' overnight update check and
+        # /win/download/<version> the installer that check points at.
+        if low_path == "/win":
+            self._serve_win_download(None); return
+        if low_path == "/win/latest.json":
+            self._serve_win_manifest(); return
+        m_win = re.match(r"^/win/download/(\d+\.\d+\.\d+)$", low_path)
+        if m_win:
+            self._serve_win_download(m_win.group(1)); return
         # Public, no-sign-in landing page for installing / re-installing the
         # player APK. The point: hand someone (or a tablet's own browser) a
         # single short URL — screens.smartechworld.com/d — where they pick
@@ -8036,8 +8162,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     # v0.2.25: one line from the web player about what its
                     # video is doing (stored or streaming, frozen, why).
                     "videoReport",
+                    # A PC running tm:rw Screens for Windows (web player
+                    # 1.3.2+): app version, Windows edition, graphics, uptime.
+                    "windows",
                 ):
                     val = body.get(key)
+                    if key == "windows":
+                        val = _clean_windows_report(val)
                     if val is None:
                         continue
                     if key in ("screenOn", "keyguardLocked", "awakeHeld"):
@@ -10094,11 +10225,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     # ── Times Square billboard ─────────────────────────────────────
 
     def _billboard_base_url(self) -> str:
-        if auth.PUBLIC_URL:
-            return auth.PUBLIC_URL.rstrip("/")
-        host = (self.headers.get("Host") or "").strip()
-        scheme = "http" if host.startswith(("127.0.0.1", "localhost")) else "https"
-        return f"{scheme}://{host}" if host else ""
+        return self._base_url()
 
     def _billboard_status(self, user: dict) -> dict:
         """What the CMS Billboard page shows. The link itself (it IS the key)
@@ -10643,6 +10770,86 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError, OSError):
                 # Client cancelled — happens when a user closes the
                 # download dialog mid-stream. Drop silently.
+                return
+        finally:
+            upstream.close()
+
+    def _base_url(self) -> str:
+        """This server's address for absolute links: SCREENS_PUBLIC_URL, else
+        the Host the request came in on."""
+        if auth.PUBLIC_URL:
+            return auth.PUBLIC_URL.rstrip("/")
+        host = (self.headers.get("Host") or "").strip()
+        scheme = "http" if host.startswith(("127.0.0.1", "localhost")) else "https"
+        return f"{scheme}://{host}" if host else ""
+
+    def _serve_win_manifest(self) -> None:
+        """A PC's update check. 204 = nothing published yet (the app takes
+        that as up to date); 503 = GitHub unreachable, so it tries again."""
+        info = _win_release()
+        if info is None:
+            self.send_error(503, "Windows release info unavailable"); return
+        if not info:
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        who = "/".join((q.get(k) or ["?"])[0][:40] for k in ("store", "code"))
+        print(f"[win] update check from {who}: newest is {info['version']}", file=sys.stderr)
+        body = json.dumps(_win_manifest(info, self._base_url())).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_win_download(self, version: str | None) -> None:
+        """Stream the newest Windows installer from GitHub (Range passed
+        through, so a cut download resumes). With a version, only that one:
+        the update check and the download must agree."""
+        info = _win_release()
+        if info is None:
+            self.send_error(503, "Windows release info unavailable"); return
+        if not info:
+            self.send_error(404, "No Windows release published yet"); return
+        if version and version != info["version"]:
+            self.send_error(404, f"{version} isn't the current Windows release"); return
+        url = f"https://api.github.com/repos/{WIN_RELEASES_REPO}/releases/assets/{info['installerId']}"
+        client_range = self.headers.get("Range")
+        try:
+            upstream = _github_urlopen(
+                url, accept="application/octet-stream", timeout=30,
+                extra_headers=({"Range": client_range} if client_range else None),
+            )
+        except urllib.error.HTTPError as e:
+            print(f"[win-download] upstream HTTP {e.code}: {e.reason}", file=sys.stderr)
+            self.send_error(416 if e.code == 416 else 502, f"Upstream fetch failed ({e.code})")
+            return
+        except Exception as e:
+            print(f"[win-download] upstream fetch failed: {e}", file=sys.stderr)
+            self.send_error(502, "Upstream fetch failed")
+            return
+        try:
+            status = getattr(upstream, "status", None) or 200
+            self.send_response(206 if status == 206 else 200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            for h in ("Content-Range", "Content-Length"):
+                if upstream.headers.get(h):
+                    self.send_header(h, upstream.headers.get(h))
+            name = re.sub(r'[^A-Za-z0-9._-]', "_", info["installerName"])
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = upstream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError, OSError):
                 return
         finally:
             upstream.close()

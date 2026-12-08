@@ -15,6 +15,12 @@ const AutoUpdateFlag = ({ s }) => {
   );
 };
 
+// A PC running tm:rw Screens for Windows shows its Windows app's version
+// (the web player inside it updates with the CMS).
+// Web players name their version "web-1.3.2", so no "v" in front.
+const screenAppLabel = (s) => s.windows ? `PC v${s.windows.app}`
+  : !s.appVersion ? '' : String(s.appVersion).startsWith('web-') ? s.appVersion : `v${s.appVersion}`;
+
 const ScreenCard = ({ s, selected, onToggle, onOpen }) => {
   const [hover, setHover] = React.useState(false);
   const statusLabel = { online: 'Online', offline: 'Offline', warn: 'Needs attention', updating: 'Updating' }[s.status];
@@ -52,9 +58,9 @@ const ScreenCard = ({ s, selected, onToggle, onOpen }) => {
           </div>
         )}
         <div style={{ position: 'absolute', top: 8, right: 8, display: 'flex', gap: 4 }}>
-          {s.appVersion && (
-            <div className="tnum" title="App version" style={{ background: 'rgba(9,9,11,0.55)', color: '#fff', borderRadius: 4, padding: '2px 6px', fontSize: 10, display: 'inline-flex', alignItems: 'center' }}>
-              v{s.appVersion}
+          {(s.windows || s.appVersion) && (
+            <div className="tnum" title={s.windows ? 'Windows PC, app version' : 'App version'} style={{ background: 'rgba(9,9,11,0.55)', color: '#fff', borderRadius: 4, padding: '2px 6px', fontSize: 10, display: 'inline-flex', alignItems: 'center' }}>
+              {screenAppLabel(s)}
             </div>
           )}
           <div style={{ background: 'rgba(9,9,11,0.55)', color: '#fff', borderRadius: 4, padding: '2px 6px', fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -143,9 +149,9 @@ const ScreenRow = ({ s, selected, onToggle, onOpen }) => {
       </div>
       {/* v0.1.81: app version per screen, so you can spot which boxes are
           behind without opening each one. '—' until the tablet has checked in. */}
-      <span className="tnum scr-mobile-hide" title="App version"
-        style={{ fontSize: 11, color: 'var(--ink-3)', width: 52, textAlign: 'right' }}>
-        {s.appVersion ? `v${s.appVersion}` : '—'}
+      <span className="tnum scr-mobile-hide" title={s.windows ? 'Windows PC, app version' : 'App version'}
+        style={{ fontSize: 11, color: 'var(--ink-3)', width: 64, textAlign: 'right', whiteSpace: 'nowrap' }}>
+        {screenAppLabel(s) || '—'}
       </span>
       <span className="tnum scr-mobile-hide" style={{ fontSize: 11, color: 'var(--ink-3)', width: 70, textAlign: 'right' }}>{s.brand || '—'}</span>
       <Icon.chevR size={13} />
