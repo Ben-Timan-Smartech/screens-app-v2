@@ -140,6 +140,11 @@ PERMISSIONS: dict[str, set[str]] = {
     "billboard.edit":  {"owner"},
 
     "activity.view":   {"owner", "super_admin", "admin", "manager"},
+
+    # Remote console on in-store Windows PCs: PowerShell on the PC, a live
+    # screenshot, restart. Owner and Super Admins (Ben, 08/12/2026). Every
+    # command is in the PC's audit log.
+    "console.use":     {"owner", "super_admin"},
 }
 
 

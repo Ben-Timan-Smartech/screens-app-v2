@@ -2011,6 +2011,12 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
               </div>
             </CollapsibleCard>
 
+            {/* In-store Windows PCs: remote console (PcConsole.jsx). Owner and
+                Super Admins only; the server checks the same permission. */}
+            {lastKnown?.windows && targetDeviceId && can(user, 'console.use') && (
+              <PcConsoleCard deviceId={targetDeviceId} screenName={liveScreen?.name || lastKnown?.name} />
+            )}
+
             {/* v0.2.16: playlist vs web page (one live URL full screen).
                 Keyed on the mode so it remounts once the screen record
                 loads (or the mode changes) and defaultOpen re-evaluates:
