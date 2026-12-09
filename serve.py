@@ -10793,15 +10793,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     {top}
     <div class="help">
       <ol>
-        <li>Sign in to the PC's own administrator account. It can't be a
-            Microsoft account.</li>
-        <li>Download the installer and open it. If the browser warns you,
-            choose <b>Keep</b>. If Windows does, choose <b>More info</b>, then
-            <b>Run anyway</b>.</li>
-        <li>Click through it, then choose <b>Yes</b> when it asks to set this
-            PC up as a screen.</li>
-        <li>Answer its questions and restart. The PC signs in by itself and
-            shows the player.</li>
+        <li>Sign in to the PC as an administrator.</li>
+        <li>Download the installer and open it. If Windows warns you, choose
+            <b>More info</b>, check the publisher is Smartech Retail Group
+            Limited, then choose <b>Run anyway</b>.</li>
+        <li>Choose <b>Yes</b> when it asks to set this PC up as a screen, and
+            <b>Yes</b> again when Windows asks.</li>
+        <li>Answer its questions and restart. The PC signs in to the screen's
+            own Windows account and shows the player.</li>
       </ol>
     </div>
     <div class="foot">Installing on an Android screen? <a href="/download">Get the Android player</a>.</div>""")
