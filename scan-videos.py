@@ -24,6 +24,7 @@ seed for the CMS. Nothing loads it any more: the CMS reads /api/library.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1067,6 +1068,58 @@ def _change_matters(change: dict, listed_ids: set[str]) -> bool:
             or name.endswith(VIDEO_EXTS) or name.endswith(IMAGE_EXTS))
 
 
+def _file_key(media_url: str) -> str:
+    """A short, permanent key for a library file: its Drive file id when the
+    mediaUrl is /media/<drive id>, else a hash of the local path."""
+    m = re.match(r"^/media/([^/?#]+)$", media_url or "")
+    if m:
+        return urllib.parse.unquote(m.group(1))
+    return hashlib.sha1((media_url or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _stable_ids(videos: list[dict], prev_videos: list[dict],
+                reserved: set[str] | None = None) -> list[dict]:
+    """Keep each file's library id from one scan to the next.
+
+    Ids used to be <brand>-<n> by position in the folder, so adding or
+    renaming one file renumbered the rest of the brand. Screens save the id
+    with each playlist item and players cache videos by id, so a renumber
+    made an add silently do nothing, or play the wrong video (Flexispot
+    Portago on PH.GD2, Dec 2026).
+
+    A file seen before keeps the id it had, matched by mediaUrl (which holds
+    its Drive file id). A new file gets <brand>-<Drive file id>, which no
+    other file can ever have, so an id is never handed to a different file.
+    `reserved` holds ids already used elsewhere in the library (other brands
+    on a single-folder refresh)."""
+    taken: set[str] = set(reserved or ())
+    taken.update(v["id"] for v in prev_videos
+                 if v.get("id") and (v.get("mediaUrl") or "").startswith("/uploaded/"))
+    prev_by_url: dict[str, str] = {}
+    for v in prev_videos:
+        url, vid = v.get("mediaUrl"), v.get("id")
+        if url and vid and not url.startswith("/uploaded/"):
+            prev_by_url.setdefault(url, vid)
+    # Known files first, so a new file can't take an id a known one keeps.
+    fresh: list[dict] = []
+    for v in videos:
+        kept = prev_by_url.get(v.get("mediaUrl") or "")
+        if kept and kept not in taken:
+            v["id"] = kept
+            taken.add(kept)
+        else:
+            fresh.append(v)
+    for v in fresh:
+        brand_part = (v.get("id") or "").rsplit("-", 1)[0] or "video"
+        base = f"{brand_part}-{_file_key(v.get('mediaUrl') or '')}"
+        cand, n = base, 2
+        while cand in taken:
+            cand, n = f"{base}-{n}", n + 1
+        v["id"] = cand
+        taken.add(cand)
+    return videos
+
+
 def _keep_uploads(library: dict) -> dict:
     """Carry the CMS's own uploads (mediaUrl "/uploaded/...") over from the
     library.json on disk into a freshly scanned library, with their brand
@@ -1131,6 +1184,8 @@ def _scan_single_brand(only_brand: str, cloud_mode: bool, sticky_flags: dict) ->
     BRANDS.append(target)
     new_videos = collect_videos_drive() if cloud_mode else collect_videos()
     print(f"[folder] re-scanned '{target['name']}': {len(new_videos)} video(s)", flush=True)
+    other_videos = [v for v in prev_videos if v.get("brand") != target["name"]]
+    _stable_ids(new_videos, prev_videos, reserved={v["id"] for v in other_videos if v.get("id")})
 
     # Re-apply per-video sticky flags (defaultUnmute, etc.).
     if sticky_flags:
@@ -1141,7 +1196,6 @@ def _scan_single_brand(only_brand: str, cloud_mode: bool, sticky_flags: dict) ->
                     v[k] = val
 
     # Merge: drop this brand's old videos, keep everyone else's.
-    other_videos = [v for v in prev_videos if v.get("brand") != target["name"]]
     merged_videos = other_videos + new_videos
 
     # Brand records: keep others, refresh this one's count (drop if empty).
@@ -1174,10 +1228,12 @@ def main():
     # (e.g. defaultUnmute, set via PATCH /api/library/videos/<id>).
     # Without this, the next scan-videos.py run wipes user choices.
     sticky_flags: dict[str, dict] = {}
+    prev_videos: list[dict] = []   # for _stable_ids: each file keeps its id
     if LIBRARY_JSON.is_file():
         try:
             prev = json.loads(LIBRARY_JSON.read_text(encoding="utf-8"))
-            for v in prev.get("videos") or []:
+            prev_videos = prev.get("videos") or []
+            for v in prev_videos:
                 vid = v.get("id")
                 if not vid:
                     continue
@@ -1300,6 +1356,7 @@ def main():
         print(f"Discovered {len(BRANDS)} brand folders under {DRIVE_ROOT}")
         videos = collect_videos()
     print(f"Collected {len(videos)} videos across {len({v['brand'] for v in videos})} brands")
+    _stable_ids(videos, prev_videos)
 
     # Re-apply the sticky flags from the previous scan.
     if sticky_flags:

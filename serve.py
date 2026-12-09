@@ -1821,6 +1821,83 @@ def _split_playable(items) -> tuple[list, list]:
     return keep, skipped
 
 
+# Players cache each video by playlist item id (<id>.mp4). Library ids used to
+# shift when a brand's Drive folder changed, so a screen could hold "flexispot-1"
+# for one video while the library had moved that id to another. Adding the
+# second then did nothing (append skipped the id as a duplicate) or, saved
+# another way, played the first video in its slot (PH.GD2, 2026-12-07). Scans
+# keep ids now, but screens still hold items saved under the old numbering.
+def _item_file(it) -> str:
+    """The file a playlist item plays: its url's path, without host or query."""
+    if not isinstance(it, dict):
+        return ""
+    url = it.get("url") or it.get("mediaUrl") or ""
+    if not isinstance(url, str):
+        return ""
+    return urllib.parse.urlsplit(url.strip()).path
+
+
+def _clash_free_id(vid: str, file_key: str, taken: dict) -> str:
+    """An id for `file_key` built from `vid`, not used on the screen for any
+    other file. The same file always gets the same id, so a repeat add still
+    dedupes."""
+    m = re.match(r"^/media/([^/]+)$", file_key)
+    if m:
+        tail = urllib.parse.unquote(m.group(1))
+    else:
+        import hashlib
+        tail = hashlib.sha1(file_key.encode("utf-8")).hexdigest()[:12]
+    cand, n = f"{vid}-{tail}", 2
+    while taken.get(cand, file_key) != file_key:
+        cand, n = f"{vid}-{tail}-{n}", n + 1
+    return cand
+
+
+def _unclash_ids(incoming: list, currents: list) -> list:
+    """`incoming` with a new id on any item whose id one of the target
+    screens (`currents`: each screen's item list) already uses for a
+    different file. Run once over a whole sync group so every member gets
+    the same ids."""
+    taken: dict = {}
+    for cur in currents:
+        for x in cur or []:
+            if isinstance(x, dict) and x.get("id") and _item_file(x):
+                taken.setdefault(x["id"], _item_file(x))
+    fixed: list = []
+    for v in incoming or []:
+        vid, key = v.get("id"), _item_file(v)
+        if vid and key and taken.get(vid, key) != key:
+            v = {**v, "id": _clash_free_id(vid, key, taken)}
+        if v.get("id"):
+            taken.setdefault(v["id"], key)
+        fixed.append(v)
+    return fixed
+
+
+def _merge_playlist(current: list, incoming: list, mode: str) -> list:
+    """The screen's new item list after a save.
+
+    An incoming item whose id the screen already uses for a different file
+    gets an id of its own, so the player downloads it instead of playing the
+    file it cached under that id. Append skips a video the screen already
+    has, by id or by file; replace takes the incoming list as it is."""
+    fixed = _unclash_ids(incoming, [current])
+    if mode != "append":
+        return fixed
+    merged = list(current or [])
+    have_ids = {x.get("id") for x in merged if isinstance(x, dict)}
+    have_files = {_item_file(x) for x in merged} - {""}
+    for v in fixed:
+        key = _item_file(v)
+        if v.get("id") in have_ids or (key and key in have_files):
+            continue
+        merged.append(v)
+        have_ids.add(v.get("id"))
+        if key:
+            have_files.add(key)
+    return merged
+
+
 # deviceId -> revision we last logged skipped items for. /api/state is polled
 # every few seconds; log once per playlist revision, not once per poll.
 _UNPLAYABLE_LOGGED: dict[str, int] = {}
@@ -7909,6 +7986,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 pushed = 0
                 held = 0
                 live_groups: set[str] = set()   # groups whose playing loop changed
+                # One set of ids for every target, so sync groups stay matched.
+                items = _unclash_ids(items, [_edit_target(d, ("items",))[0].get("items")
+                                             for d in targets])
                 for device_id in targets:
                     s = _ensure_screen_state(device_id)
                     # A real push ends any content test on this screen first,
@@ -7918,15 +7998,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     # During an event the push goes to the screen's own
                     # (post-event) playlist; the event keeps playing.
                     dest, ev = _edit_target(device_id, ("items",))
-                    if mode == "append":
-                        # Dedupe by id when appending so the same clip can't
-                        # show up twice in a row.
-                        existing_ids = {x.get("id") for x in dest["items"]}
-                        for v in items:
-                            if v.get("id") not in existing_ids:
-                                dest["items"].append(v)
-                    else:
-                        dest["items"] = list(items)
+                    # Append skips clips already on the screen; an id the
+                    # screen uses for another file gets one of its own.
+                    dest["items"] = _merge_playlist(dest["items"], items, mode)
                     if ev is not None:
                         held += 1
                     elif fan_out and s.get("syncGroup"):
@@ -9401,6 +9475,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         targets = [device_id]
                     held_by_event = 0
                     group_changed = False   # did any member's playing loop change?
+                    # One set of ids for every member, so the group stays matched.
+                    items = _unclash_ids(items, [_edit_target(t, ("items",))[0].get("items")
+                                                 for t in targets])
                     for tid in targets:
                         st = _ensure_screen_state(tid)
                         _cancel_preview_on(st)  # sync-group fan-out: same rule as above
@@ -9411,13 +9488,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                             held_by_event += 1
                         else:
                             group_changed = True
-                        if mode == "append":
-                            existing = {x.get("id") for x in dest["items"]}
-                            for v in items:
-                                if v.get("id") not in existing:
-                                    dest["items"].append(v)
-                        else:
-                            dest["items"] = list(items)
+                        dest["items"] = _merge_playlist(dest["items"], items, mode)
                         st["revision"] += 1
                         st["pushedAt"] = time.time()
                     if held_by_event:
