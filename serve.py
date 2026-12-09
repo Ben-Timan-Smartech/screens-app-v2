@@ -564,10 +564,58 @@ def _release_hold_reason(params: dict, user_agent: str, client_ip: str, version:
 # else the host from SCREENS_PUBLIC_URL, so a test server prints its own.
 DOWNLOAD_SHORT_PATH = "/d"
 _DOWNLOAD_PAGE_PATHS = ("/d", "/download", "/install")
-# The only routes the short host serves: the public, sign-in-free install page
-# and APK downloads (matched in any case). Everything else is sent to the main
+WIN_DOWNLOAD_PAGE_PATH = "/download/windows"
+# The only routes the short host serves: the public, sign-in-free install pages
+# and downloads (matched in any case). Everything else is sent to the main
 # host, where Google sign-in and the session cookie work.
-_SHORT_HOST_PATHS = _DOWNLOAD_PAGE_PATHS + ("/apk", "/apk/legacy", "/apk/modern", "/win")
+_SHORT_HOST_PATHS = _DOWNLOAD_PAGE_PATHS + (
+    WIN_DOWNLOAD_PAGE_PATH, "/apk", "/apk/legacy", "/apk/modern", "/win")
+
+
+# Both install pages' styles (Handler._send_install_page).
+_INSTALL_PAGE_CSS = """\
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: #0b0b0d; color: #e7e7ea;
+    display: flex; align-items: flex-start; justify-content: center;
+    padding: 40px 18px;
+  }
+  .card { width: 100%; max-width: 460px; }
+  .kicker { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: #6b6b73; }
+  h1 { font-size: 26px; line-height: 1.2; margin: 8px 0 6px; color: #fafafa; }
+  .ver { font-size: 13.5px; color: #9a9aa2; margin: 0 0 24px; line-height: 1.5; }
+  .ver strong { color: #d4d4d8; font-weight: 600; }
+  .btn {
+    display: flex; flex-direction: column; gap: 2px;
+    text-decoration: none; border-radius: 12px;
+    padding: 16px 18px; margin-bottom: 12px;
+    transition: transform .04s ease;
+  }
+  .btn:active { transform: scale(.99); }
+  .btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn-title { font-size: 16px; font-weight: 600; }
+  .btn-sub { font-size: 12.5px; opacity: .8; }
+  .rec { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+          background: rgba(255,255,255,.22); color: #fff; letter-spacing: .01em; white-space: nowrap; }
+  .detect { font-size: 13.5px; color: #c8c8d0; margin: 0 0 18px; line-height: 1.55;
+             background: #131316; border: 1px solid #26262c; border-radius: 10px; padding: 12px 14px; }
+  .detect strong { color: #fafafa; font-weight: 600; }
+  .help {
+    margin-top: 22px; padding: 16px 18px;
+    background: #131316; border: 1px solid #26262c; border-radius: 12px;
+    font-size: 13px; line-height: 1.6; color: #a8a8b0;
+  }
+  .help b { color: #d4d4d8; font-weight: 600; }
+  .help ol { margin: 8px 0 0; padding-left: 18px; }
+  .help li { margin-bottom: 4px; }
+  .notes { display: inline-block; margin-top: 14px; font-size: 13px; color: #7aa2f7; text-decoration: none; }
+  .foot { margin-top: 28px; font-size: 11.5px; color: #5a5a62; text-align: center; }
+  .foot a { color: #7aa2f7; }
+  .short { font-size: 13px; color: #9a9aa2; margin: -14px 0 22px; }
+  .short strong { color: #fafafa; font-weight: 600; font-family: ui-monospace, Menlo, Consolas, monospace; }
+"""
 
 
 def _short_host() -> str:
@@ -5917,10 +5965,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def _short_host_redirect(self) -> bool:
         """On SCREENS_SHORT_HOST only the public download routes are served
-        (GET/HEAD of /d, /download, /install, /apk, /apk/legacy, /apk/modern,
-        any case). Anything else goes to the same path and query on the main
-        host from SCREENS_PUBLIC_URL, because Google sign-in and the session
-        cookie only work there: 301 for GET/HEAD, 308 for other methods so
+        (GET/HEAD of _SHORT_HOST_PATHS, any case). Anything else goes to the
+        same path and query on the main host from SCREENS_PUBLIC_URL, because
+        Google sign-in and the session cookie only work there: 301 for GET/HEAD, 308 for other methods so
         the method and body survive. True when the request was answered."""
         short = _short_host()
         if not short:
@@ -5973,9 +6020,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._serve_release_download("legacy"); return
         if low_path == "/apk/modern":
             self._serve_release_download("modern"); return
-        # tm:rw Screens for Windows: /win is the newest installer (to install
-        # a PC by hand), /win/latest.json the PCs' overnight update check and
+        # tm:rw Screens for Windows: /download/windows is the page to install
+        # a PC from and /win the newest installer, which it links to.
+        # /win/latest.json is the PCs' overnight update check and
         # /win/download/<version> the installer that check points at.
+        if low_path == WIN_DOWNLOAD_PAGE_PATH:
+            self._serve_win_download_page(); return
         if low_path == "/win":
             self._serve_win_download(None); return
         if low_path == "/win/latest.json":
@@ -10698,59 +10748,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if release_url else ""
         )
 
-        page = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="robots" content="noindex">
-<title>Install the Screens player</title>
-<style>
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; min-height: 100vh;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    background: #0b0b0d; color: #e7e7ea;
-    display: flex; align-items: flex-start; justify-content: center;
-    padding: 40px 18px;
-  }}
-  .card {{ width: 100%; max-width: 460px; }}
-  .kicker {{ font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: #6b6b73; }}
-  h1 {{ font-size: 26px; line-height: 1.2; margin: 8px 0 6px; color: #fafafa; }}
-  .ver {{ font-size: 13.5px; color: #9a9aa2; margin: 0 0 24px; line-height: 1.5; }}
-  .ver strong {{ color: #d4d4d8; font-weight: 600; }}
-  .btn {{
-    display: flex; flex-direction: column; gap: 2px;
-    text-decoration: none; border-radius: 12px;
-    padding: 16px 18px; margin-bottom: 12px;
-    transition: transform .04s ease;
-  }}
-  .btn:active {{ transform: scale(.99); }}
-  .btn-row {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
-  .btn-title {{ font-size: 16px; font-weight: 600; }}
-  .btn-sub {{ font-size: 12.5px; opacity: .8; }}
-  .rec {{ font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
-          background: rgba(255,255,255,.22); color: #fff; letter-spacing: .01em; white-space: nowrap; }}
-  .detect {{ font-size: 13.5px; color: #c8c8d0; margin: 0 0 18px; line-height: 1.55;
-             background: #131316; border: 1px solid #26262c; border-radius: 10px; padding: 12px 14px; }}
-  .detect strong {{ color: #fafafa; font-weight: 600; }}
-  .help {{
-    margin-top: 22px; padding: 16px 18px;
-    background: #131316; border: 1px solid #26262c; border-radius: 12px;
-    font-size: 13px; line-height: 1.6; color: #a8a8b0;
-  }}
-  .help b {{ color: #d4d4d8; font-weight: 600; }}
-  .help ol {{ margin: 8px 0 0; padding-left: 18px; }}
-  .help li {{ margin-bottom: 4px; }}
-  .notes {{ display: inline-block; margin-top: 14px; font-size: 13px; color: #7aa2f7; text-decoration: none; }}
-  .foot {{ margin-top: 28px; font-size: 11.5px; color: #5a5a62; text-align: center; }}
-  .short {{ font-size: 13px; color: #9a9aa2; margin: -14px 0 22px; }}
-  .short strong {{ color: #fafafa; font-weight: 600; font-family: ui-monospace, Menlo, Consolas, monospace; }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="kicker">Smartech Screens</div>
+        self._send_install_page("Install the Screens player", f"""\
     <h1>Install the player</h1>
     <p class="ver">{ver_line}</p>
     <p class="short">To open this page on another screen, type <strong>{short_addr}</strong></p>
@@ -10769,7 +10767,61 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         <li>Launch <b>Screens</b> and follow on-screen setup.</li>
       </ol>
     </div>
-    <div class="foot">Modern = Android 8 and newer · Legacy = Android 6 / 7. If a build won't install, try the other one.</div>
+    <div class="foot">Modern = Android 8 and newer · Legacy = Android 6 / 7. If a build won't install, try the other one.<br>Installing on a Windows PC? <a href="{WIN_DOWNLOAD_PAGE_PATH}">Get the Windows installer</a>.</div>""")
+
+    def _serve_win_download_page(self) -> None:
+        """Public, sign-in-free page for installing tm:rw Screens for Windows
+        on an in-store PC. The button is /win, the newest published
+        installer."""
+        info = _win_release()
+        if info:
+            published = (info.get("pubDate") or "")[:10]   # YYYY-MM-DD
+            size = info.get("installerSize") or 0
+            top = (
+                f'<p class="ver">Latest version <strong>v{html.escape(info["version"])}</strong>'
+                + (f" · released {html.escape(published)}" if published else "")
+                + '</p>\n    <a class="btn" download href="/win" style="background:#2563eb;color:#fff">'
+                '<span class="btn-title">Download for Windows</span>'
+                + (f'<span class="btn-sub">{size / 1_000_000:.1f} MB</span>' if size else "")
+                + '</a>'
+            )
+        else:
+            top = ('<p class="detect">The installer isn\'t available right now. '
+                   'Try again in a few minutes.</p>')
+        self._send_install_page("Install Screens on a Windows PC", f"""\
+    <h1>Install on a Windows PC</h1>
+    {top}
+    <div class="help">
+      <ol>
+        <li>Sign in to the PC's own administrator account. It can't be a
+            Microsoft account.</li>
+        <li>Download the installer and open it. If the browser warns you,
+            choose <b>Keep</b>. If Windows does, choose <b>More info</b>, then
+            <b>Run anyway</b>.</li>
+        <li>Click through it, then choose <b>Yes</b> when it asks to set this
+            PC up as a screen.</li>
+        <li>Answer its questions and restart. The PC signs in by itself and
+            shows the player.</li>
+      </ol>
+    </div>
+    <div class="foot">Installing on an Android screen? <a href="/download">Get the Android player</a>.</div>""")
+
+    def _send_install_page(self, title: str, inner: str) -> None:
+        """Send one of the install pages. `title` and `inner` are HTML."""
+        page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>{title}</title>
+<style>
+{_INSTALL_PAGE_CSS}</style>
+</head>
+<body>
+  <div class="card">
+    <div class="kicker">Smartech Screens</div>
+{inner}
   </div>
 </body>
 </html>"""

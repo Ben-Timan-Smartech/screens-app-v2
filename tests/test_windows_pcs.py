@@ -123,6 +123,21 @@ class WindowsRoutes(unittest.TestCase):
         self.assertEqual(self.get("/win/latest.json")[0], 503)
         self.assertEqual(self.get("/win")[0], 503)
 
+    def test_install_page(self):
+        self.release(serve._win_release_from(RELEASE, lambda repo, aid: "sig"))
+        for path in ("/download/windows", "/Download/Windows/"):
+            status, body = self.get(path)
+            self.assertEqual(status, 200)
+            self.assertIn(b"v0.1.1", body)
+            self.assertIn(b'href="/win"', body)
+
+    def test_install_page_with_nothing_to_download(self):
+        for info in ({}, None):
+            self.release(info)
+            status, body = self.get("/download/windows")
+            self.assertEqual(status, 200)
+            self.assertNotIn(b'href="/win"', body)
+
     def test_download_must_match_the_check(self):
         self.release(serve._win_release_from(RELEASE, lambda repo, aid: "sig"))
         self.assertEqual(self.get("/win/download/0.1.0")[0], 404)
