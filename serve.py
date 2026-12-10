@@ -16,6 +16,7 @@ Run from the project root:
 
 from __future__ import annotations
 
+import functools
 import hmac
 import html
 import http.server
@@ -395,9 +396,10 @@ def _win_manifest(info: dict, base_url: str) -> dict:
 
 def _clean_windows_report(val) -> dict | None:
     """What a PC running tm:rw Screens for Windows says about itself in its
-    heartbeat: app version, Windows edition, graphics card, uptime, and why it
-    last turned down a CMS button. Short strings and numbers only, so nothing
-    else lands on the screen record."""
+    heartbeat: app version, Windows edition, graphics card, uptime, whether
+    it's a laptop, which controllers are plugged in, and why it last turned
+    down a CMS button. Short strings and numbers only, so nothing else lands
+    on the screen record."""
     if not isinstance(val, dict):
         return None
 
@@ -415,6 +417,13 @@ def _clean_windows_report(val) -> dict | None:
 
     out = {"app": text("app", 32), "edition": text("edition", 80),
            "gpu": text("gpu", 200), "uptimeSec": secs("uptimeSec")}
+    # Both only from app v0.1.4. An empty controller list is kept: it means
+    # nothing is plugged in, where no list means the app doesn't say.
+    if val.get("form") in ("laptop", "desktop"):
+        out["form"] = val["form"]
+    if isinstance(val.get("controllers"), list):
+        names = (text("name", 64, {"name": n}) for n in val["controllers"][:8])
+        out["controllers"] = [n for n in names if n]
     # "The PC didn't reboot: it only started 45 seconds ago."
     no = val.get("refused")
     if isinstance(no, dict) and no.get("command") in ("reboot", "restartPlayer", "update"):
@@ -423,6 +432,53 @@ def _clean_windows_report(val) -> dict | None:
             why = re.sub(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "<url>", why)
             out["refused"] = {"command": no["command"], "why": why, "agoSec": ago}
     return out if out["app"] else None
+
+
+# ── Device types ─────────────────────────────────────────────────────
+# What kind of thing a screen is. Worked out here from what the device
+# reports, sent in /api/screens as `deviceType`, and used by every CMS view.
+# The CMS's names and icons for these are DEVICE_TYPES in components/data.jsx.
+# Staff can overrule it on the screen's page (`deviceTypeOverride`).
+DEVICE_TYPES = ("tablet", "android-box", "samsung-tv", "windows-pc",
+                "windows-laptop", "web", "android")
+
+# Android hardware by model. A model that isn't here comes out as plain
+# "android" rather than a guess: staff can set it, or add it below.
+_TABLET_MODELS = re.compile(
+    r"\bWST\d+|"          # Rockchip WST36 / WST29: the NYC tablets
+    r"\bOCT\d+V|"         # Allwinner ADSA-OCT156V-T: the Selfridges tablets
+    r"\b21051182G\b|"     # Xiaomi Pad 5
+    r"\b(tab|tablet|pad)\b", re.I)
+_BOX_MODELS = re.compile(
+    r"\bMBOX\b|\bTX\d+ ?mini|\bADT-\d|\bT95|\bMiTV-|\bAndroid ?TV\b|"
+    r"\bBackpack-\d", re.I)   # Elo Backpack: a box that clips behind a display
+
+
+@functools.lru_cache(maxsize=512)
+def _android_device_type(model: str) -> str:
+    if _BOX_MODELS.search(model):
+        return "android-box"
+    return "tablet" if _TABLET_MODELS.search(model) else "android"
+
+
+def _detected_device_type(s: dict) -> str:
+    """The device type from what the screen itself reports."""
+    model = s.get("deviceModel")
+    model = model if isinstance(model, str) else ""
+    if s.get("appFlavor") != "web":
+        return _android_device_type(model)
+    win = s.get("windows")
+    if isinstance(win, dict) and win.get("form") == "laptop":
+        return "windows-laptop"
+    if isinstance(win, dict) or model.startswith("Windows PC"):
+        return "windows-pc"
+    return "samsung-tv" if model.startswith("Samsung Tizen") else "web"
+
+
+def _device_type(s: dict) -> str:
+    """What staff set, or else what the screen reports."""
+    chosen = s.get("deviceTypeOverride")
+    return chosen if chosen in DEVICE_TYPES else _detected_device_type(s)
 
 
 # v0.2.22: automatic (overnight) updates only go to screens that can finish
@@ -7355,6 +7411,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                                   < _version_tuple(AUTO_UPDATE_MIN_APP)
                                                   else "on" if s.get("autoConfirmEnabled") else "off"),
                         "autoUpdateMinApp":      AUTO_UPDATE_MIN_APP,
+                        "deviceType":            _device_type(s),
+                        "deviceTypeDetected":    _detected_device_type(s),
                         "onlineThresholdSec":    int(_online_threshold_sec(pm)),
                         "liveThresholdSec":      int(_live_threshold_sec(pm)),
                         "secondsSinceHeartbeat": round(now - last, 1) if last else None,
@@ -9246,6 +9304,45 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     s["revision"] += 1
                 _save_per_screen()
             self._send_json({"ok": True, "cityBrand": dict(_city_brand)})
+            return
+
+        # ── Device type ──────────────────────────────────────────
+        # POST /api/screens/device-type  { deviceIds: [...], deviceType: "tablet" | null }
+        # Staff saying what one or more screens are, for models the server
+        # can't tell apart. null goes back to automatic. Heartbeats and
+        # re-registering never touch it.
+        if path == "/api/screens/device-type":
+            if self._require_perm("screens.push") is None:
+                return
+            kind = body.get("deviceType")
+            device_ids = body.get("deviceIds")
+            if kind is not None and kind not in DEVICE_TYPES:
+                self._send_json({"error": "unknown_device_type"}, status=400); return
+            if not isinstance(device_ids, list) or not device_ids:
+                self._send_json({"error": "no_screens"}, status=400); return
+            done: list[str] = []
+            with _STATE_LOCK:
+                for did in dict.fromkeys(str(d) for d in device_ids):
+                    s = _screens.get(did)
+                    if s is None:
+                        continue   # gone since the CMS listed it
+                    if kind is None:
+                        s.pop("deviceTypeOverride", None)
+                    else:
+                        s["deviceTypeOverride"] = kind
+                    done.append(did)
+                names = [_screens[d].get("name") or d for d in done]
+                if done:
+                    _save_screens_soon()
+            if done:
+                n = len(done)
+                _log_activity(
+                    kind="settings",
+                    text=f"Set the device type of {names[0] if n == 1 else f'{n} screens'}",
+                    icon="settings",
+                    target=done[0] if n == 1 else None,
+                )
+            self._send_json({"ok": True, "deviceType": kind, "screensTargeted": len(done)})
             return
 
         # ── Bulk screen command (v0.2.15) ────────────────────────

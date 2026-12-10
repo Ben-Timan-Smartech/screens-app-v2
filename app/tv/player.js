@@ -25,7 +25,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'web-1.3.4';
+  var VERSION = 'web-1.3.5';
   var FLAVOR = 'web';
 
   // ── On a Windows PC ─────────────────────────────────────────────────
@@ -44,8 +44,19 @@
       edition: String(PC.edition || ''),
       gpu: String(PC.gpu || ''),
       uptimeSec: booted ? Math.max(0, Math.round((Date.now() - booted) / 1000)) : null,
+      form: PC.form === 'laptop' || PC.form === 'desktop' ? PC.form : undefined,
+      controllers: pcControllers(),
       refused: pcRefusal()
     };
+  }
+
+  // Flight sticks and gamepads plugged in. The app keeps the list up to date,
+  // so it's read fresh each time. Undefined when the app doesn't report them;
+  // an empty list means nothing is plugged in.
+  function pcControllers() {
+    var list = window.__TMRW_CONTROLLERS__;
+    if (!Array.isArray(list)) return undefined;
+    return list.slice(0, 8).map(function (n) { return String(n).slice(0, 64); });
   }
 
   // Why the app last turned down a CMS button. Kept in storage, because the

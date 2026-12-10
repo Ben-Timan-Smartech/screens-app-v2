@@ -1745,7 +1745,7 @@ const ExperiencesPane = ({ canManage, isMobile }) => {
         <div style={{ flex: 1, minWidth: 220 }}>
           <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-1)' }}>Guided experiences</div>
           <div style={{ fontSize: 11, color: 'var(--ink-4)', marginTop: 2, maxWidth: 560 }}>
-            Interactive pages a customer can tap through on a screen. The tablet downloads one
+            Interactive pages a customer can tap through on a screen. The screen downloads it
             once and runs it from its own storage, so it keeps working with no wifi. Point a
             screen at one from that screen’s page → Display &amp; playback → Guided experience.
           </div>
