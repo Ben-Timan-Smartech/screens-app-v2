@@ -83,7 +83,7 @@ const CreateUserForm = ({ onSave, onCancel }) => {
         </div>
       </div>
       <div style={{ display: 'flex', alignItems: 'center', marginTop: 14 }}>
-        <div style={{ fontSize: 11, color: 'var(--ink-4)', flex: 1 }}>The PIN is what the user types on a tablet to swap content.</div>
+        <div style={{ fontSize: 11, color: 'var(--ink-4)', flex: 1 }}>The PIN is what the user types on a screen to swap content.</div>
         <Button variant="ghost" size="sm" onClick={onCancel}>Cancel</Button>
         <Button variant="primary" size="sm" disabled={!valid} onClick={() => onSave({ name: name.trim(), email: email.trim(), role, pin })}>Create user</Button>
       </div>
@@ -287,7 +287,7 @@ const AddStoreForm = ({ cities, onAdded, onCancel }) => {
         <Button size="sm" variant="ghost" onClick={onCancel}>Cancel</Button>
         <div style={{ flex: 1 }} />
         <div style={{ fontSize: 11, color: 'var(--ink-4)' }}>
-          Shows on a tablet's setup screen within 30 seconds; running screens pick it up on next launch.
+          Shows on a new screen's setup page within 30 seconds; running screens pick it up on next launch.
         </div>
       </div>
     </div>
@@ -335,7 +335,7 @@ const LocationsTab = () => {
         <div style={{ flex: 1 }}>
           <div style={{ fontSize: 16, fontWeight: 500, color: 'var(--ink-1)' }}>Locations</div>
           <div style={{ fontSize: 12, color: 'var(--ink-4)', marginTop: 2 }}>
-            Pickable values for the cascading location dropdowns. Used by the on-tablet device admin and the add-screen flow.
+            Pickable values for the cascading location dropdowns. Used by Device admin on each screen and the add-screen flow.
           </div>
         </div>
       </div>
@@ -422,7 +422,7 @@ const LocationsTab = () => {
         <div style={{ flex: 1 }}>
           <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-1)', marginBottom: 4 }}>Screen Code is free text</div>
           <div style={{ fontSize: 12, color: 'var(--ink-3)', lineHeight: 1.5 }}>
-            Every level above is a fixed dropdown. Screen Code (e.g. <code style={{ fontFamily: 'var(--font-mono)' }}>GF.A.1</code> or <code style={{ fontFamily: 'var(--font-mono)' }}>A1</code>) is the only field you type by hand on the tablet.
+            Every level above is a fixed dropdown. Screen Code (e.g. <code style={{ fontFamily: 'var(--font-mono)' }}>GF.A.1</code> or <code style={{ fontFamily: 'var(--font-mono)' }}>A1</code>) is the only field you type by hand on the screen.
           </div>
         </div>
       </div>
@@ -833,7 +833,7 @@ const DriveSyncTab = () => {
         <SettingsRow
           label="Storage"
           sub={cloud
-            ? 'Videos stream from Drive on demand and cache on each tablet — the CMS server keeps no copies of its own.'
+            ? 'Videos stream from Drive on demand and cache on each screen. The CMS server keeps no copies of its own.'
             : 'Videos stream in place from Drive — the CMS server keeps no copies of its own.'}>
           <Chip tone="outline">Zero-copy</Chip>
         </SettingsRow>

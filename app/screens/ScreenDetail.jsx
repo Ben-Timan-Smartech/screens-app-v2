@@ -147,6 +147,7 @@ const CollapsibleCard = ({ title, summary, defaultOpen = false, padding = 16, ch
 };
 
 const DisplayResolutionCard = ({ screen, onSetMode, canEdit, isLive }) => {
+  const noun = deviceTypeOf(screen?.deviceType).noun;
   const modes = Array.isArray(screen?.supportedModes) ? screen.supportedModes : [];
   if (modes.length === 0) return null;
   const override = screen?.displayMode ?? null;        // null = auto
@@ -167,13 +168,13 @@ const DisplayResolutionCard = ({ screen, onSetMode, canEdit, isLive }) => {
     <CollapsibleCard title="Display resolution" summary={summary} padding={16}>
       <div style={{ fontSize: 11, color: 'var(--ink-4)', marginBottom: 10 }}>
         {isLive
-          ? 'Switches the box\'s HDMI output to the selected mode. Some boxes (TX3 Mini, generic Android TV sticks) boot at 720p even when the panel supports more — pick a higher mode here.'
-          : 'Saves the override now; the tablet applies it when it reconnects.'}
+          ? `Switches the ${noun}'s video output to the selected mode. Some boxes (TX3 Mini, generic Android TV sticks) start at 720p even when the TV supports more: pick a higher mode here.`
+          : `Saves now; the ${noun} applies it when it reconnects.`}
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
         <ResolutionRow
           label="Auto"
-          sub="Let the box keep its current HDMI mode."
+          sub={`Let the ${noun} keep its current mode.`}
           selected={override === null}
           disabled={!canEdit}
           onClick={() => override !== null && onSetMode(null)}
@@ -182,7 +183,7 @@ const DisplayResolutionCard = ({ screen, onSetMode, canEdit, isLive }) => {
           <ResolutionRow
             key={m.id}
             label={labelFor(m)}
-            sub={m.id === active ? 'Currently active on the tablet.' : null}
+            sub={m.id === active ? `Currently active on the ${noun}.` : null}
             selected={override === m.id}
             disabled={!canEdit}
             onClick={() => override !== m.id && onSetMode(m.id)}
@@ -230,13 +231,14 @@ const ResolutionRow = ({ label, sub, selected, disabled, onClick }) => (
 // the picture comes out sideways / upside-down. Reuses the same radio rows as
 // the resolution picker. 0° (default) = no rotation.
 const ROTATION_OPTIONS = [
-  { deg: 0,   label: 'None',          sub: 'Default — output the way the box reports it.' },
+  { deg: 0,   label: 'None',          sub: 'Default. Shown the way the device reports it.' },
   { deg: 90,  label: 'Rotate 90°',    sub: 'Quarter-turn clockwise.' },
   { deg: 180, label: 'Rotate 180°',   sub: 'Upside-down mount.' },
   { deg: 270, label: 'Rotate 270°',   sub: 'Quarter-turn anticlockwise.' },
 ];
 
 const DisplayRotationCard = ({ screen, onSetRotation, canEdit, isLive }) => {
+  const noun = deviceTypeOf(screen?.deviceType).noun;
   const current = Number(screen?.rotation) || 0;
   const summary = current === 0 ? 'None' : `${current}°`;
   return (
@@ -244,7 +246,7 @@ const DisplayRotationCard = ({ screen, onSetRotation, canEdit, isLive }) => {
       <div style={{ fontSize: 11, color: 'var(--ink-4)', marginBottom: 10 }}>
         {isLive
           ? 'Rotates the whole screen output. Use when the panel is physically mounted turned and the picture comes out sideways or upside-down.'
-          : 'Saves the rotation now; the tablet applies it when it reconnects.'}
+          : `Saves now; the ${noun} applies it when it reconnects.`}
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
         {ROTATION_OPTIONS.map((o) => (
@@ -561,16 +563,16 @@ const ContentModeCard = ({ screen, canEdit, isLive, onSave, onReload }) => {
   );
 };
 
-const PollModeRow = ({ value, onChange, disabled, isLive }) => {
+const PollModeRow = ({ value, onChange, disabled, isLive, noun }) => {
   const modes = [
     { key: 'fast',   label: 'Fast',   detail: '10 s'   },
     { key: 'normal', label: 'Normal', detail: '60 s'   },
     { key: 'slow',   label: 'Slow',   detail: '5 min'  },
   ];
   const sub = ({
-    fast:   'Tablet checks the server every 10 s. Use for install / debugging.',
-    normal: 'Tablet checks the server every 60 s. Default for most screens.',
-    slow:   'Tablet checks every 10 min and skips the per-location splash. Use for cellular / metered installs.',
+    fast:   `The ${noun} checks the server every 10 s. Use for install / debugging.`,
+    normal: `The ${noun} checks the server every 60 s. Default for most screens.`,
+    slow:   `The ${noun} checks every 10 min and skips the per-location splash. Use for cellular / metered installs.`,
   })[value] || '';
   return (
     <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '8px 0' }}>
@@ -578,7 +580,7 @@ const PollModeRow = ({ value, onChange, disabled, isLive }) => {
         <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-1)' }}>Poll mode</div>
         <div style={{ fontSize: 11, color: 'var(--ink-4)', marginTop: 1 }}>
           {sub}
-          {!isLive && ' Saves now, applies when the tablet reconnects.'}
+          {!isLive && ` Saves now, applies when the ${noun} reconnects.`}
         </div>
       </div>
       <div style={{
@@ -655,7 +657,7 @@ const ToggleRow = ({ label, sub, value, onChange, disabled }) => (
 // experience and see it in the library, but it could never appear here, so
 // there was no way to actually put it on a screen short of pasting a URL. It
 // didn't even list the second built-in.
-const ExperienceRow = ({ value, onChange, position, onPositionChange, disabled, isLive }) => {
+const ExperienceRow = ({ value, onChange, position, onPositionChange, disabled, isLive, noun }) => {
   const { experiences, loading: expLoading } = useExperiences();
   const current = value || '';
   // Match on the absolute URL the server reports. While the list is still
@@ -677,7 +679,7 @@ const ExperienceRow = ({ value, onChange, position, onPositionChange, disabled, 
             {current
               ? 'Video plays as the attract loop; a tap opens this interactive experience, which idles back to the loop. Runs offline once cached.'
               : 'Off — plain video screen. Set an interactive brand experience the customer can tap into.'}
-            {!isLive && ' Saves now, applies when the tablet reconnects.'}
+            {!isLive && ` Saves now, applies when the ${noun} reconnects.`}
             {current && (
               <>
                 {' '}
@@ -953,6 +955,32 @@ const LocField = ({ label, hint, children }) => (
     {hint && <div style={{ fontSize: 10.5, color: 'var(--ink-4)', marginTop: 4, lineHeight: 1.4 }}>{hint}</div>}
   </div>
 );
+// What this screen is (tablet, Android box, TV, PC...). Worked out from what it
+// reports; staff can set it here when that's wrong or unknown.
+const DeviceTypeCard = ({ screen, canEdit, onSet }) => {
+  const saved = screen?.deviceTypeOverride || '';
+  const [pick, setPick] = React.useState(null);   // what was just chosen, until the server has it
+  React.useEffect(() => { setPick(null); }, [saved]);
+  const value = pick != null ? pick : saved;
+  const type = deviceTypeOf(value || screen?.deviceTypeDetected);
+  const choose = async (id) => {
+    setPick(id);
+    if (!await onSet(id || null)) setPick(null);
+  };
+  return (
+    <CollapsibleCard title="Device type" summary={type.label}
+      defaultOpen={!!screen && !saved && screen.deviceTypeDetected === 'android'}>
+      <LocField label="This screen is" hint={type.hint}>
+        <select style={LOC_SELECT_STYLE} value={value} disabled={!canEdit}
+          onChange={(e) => choose(e.target.value)}>
+          <option value="">Automatic ({deviceTypeOf(screen?.deviceTypeDetected).label})</option>
+          {DEVICE_TYPES.filter((t) => t.id !== 'android').map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+        </select>
+      </LocField>
+    </CollapsibleCard>
+  );
+};
+
 const LocationCard = ({ location, canEdit, onSave }) => {
   const tax = (typeof LOCATION_TAXONOMY !== 'undefined')
     ? LOCATION_TAXONOMY : { regions: [], cities: [], stores: [], concepts: [] };
@@ -1158,6 +1186,14 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
   const isLive = lastKnown?.live != null ? !!lastKnown.live : isOnline;
   const liveScreen = isOnline ? lastKnown : null;
   const hasHistory = !!lastKnown;
+  // What to call it ("this TV", "the box"), and whether it's the website
+  // rather than an app: a Samsung TV, a PC or a browser.
+  const noun = deviceTypeOf(lastKnown?.deviceType).noun;
+  const isWeb = lastKnown?.appFlavor === 'web';
+  // The line under its name. A PC and a browser report their type as their
+  // model ("Windows PC (Chromium 158)"), so don't say it twice.
+  const modelDetail = lastKnown?.windows?.edition
+    || String(lastKnown?.deviceModel || '').replace(/^(?:Windows PC|Web browser) \((.+)\)$/, '$1');
 
   // allStores() includes CMS-added stores and offices; MOCK_STORES alone
   // made their breadcrumb fall back to the first built-in store.
@@ -1240,6 +1276,9 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
     // Android and WebView. Uptime only while it's checking in.
     pc:            lastKnown.windows ? {
       edition: lastKnown.windows.edition || '—',
+      // Flight sticks and gamepads. Null when the app doesn't report them.
+      controllers: Array.isArray(lastKnown.windows.controllers)
+        ? (lastKnown.windows.controllers.join(', ') || 'None plugged in') : null,
       gpu:     lastKnown.windows.gpu || '—',
       app:     `v${lastKnown.windows.app}`,
       uptime:  isLive && lastKnown.windows.uptimeSec != null
@@ -1273,7 +1312,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
 
   const [busy, setBusy] = React.useState(null);
   const handleRename = async (next) => {
-    if (!targetDeviceId) throw new Error('No registered tablet for this screen yet');
+    if (!targetDeviceId) throw new Error('Nothing is registered for this screen yet');
     // Capture the name the poll is currently reporting so the effect above
     // knows when the server has moved past it.
     renameBaselineRef.current = screen.name;
@@ -1282,21 +1321,34 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
     showToast(`Renamed to “${next}”`, 'ok');
   };
   const handleSetLocation = async (fields) => {
-    if (!targetDeviceId) { showToast('No registered tablet for this screen yet', 'err'); return; }
+    if (!targetDeviceId) { showToast('Nothing is registered for this screen yet', 'err'); return; }
     try {
       await setScreenLocation(targetDeviceId, fields);
       showToast(
-        isLive ? 'Location updated — splash refreshes on the next poll'
-               : 'Location saved — applies when the tablet reconnects',
+        isLive ? 'Location updated. The splash refreshes on the next poll.'
+               : `Location saved. Applies when the ${noun} reconnects.`,
         'ok',
       );
     } catch (e) {
       showToast(`Failed: ${e.message}`, 'err');
     }
   };
-  const handleCommand = async (command, label) => {
+  const handleSetDeviceType = async (id) => {
+    if (!targetDeviceId) return false;
+    try {
+      await setDeviceType([targetDeviceId], id);
+      showToast(`Device type: ${deviceTypeOf(id || lastKnown?.deviceTypeDetected).label}`, 'ok');
+      return true;
+    } catch (e) {
+      showToast(`Failed: ${e.message}`, 'err');
+      return false;
+    }
+  };
+  // `ask` starts the question ("Clear the cache on" this TV?), `label` is the
+  // short name for the message after.
+  const handleCommand = async (command, ask, label = ask) => {
     if (!targetDeviceId) {
-      showToast('No registered tablet for this slot yet', 'err');
+      showToast('Nothing is registered for this screen yet', 'err');
       return;
     }
     // v0.1.57: unregister is now a server-side delete. The confirm
@@ -1305,10 +1357,11 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
     const isUnregister = command === 'unregister';
     const note = isUnregister
       ? `Unregister ${liveScreen?.name || 'this screen'}?\n\nThis removes it from the CMS immediately. ` +
-        `If the tablet is still online it'll fall back to onboarding on its next poll.`
-      : isLive
-      ? (lastKnown?.windows ? `${label} this PC?` : `${label} the live tablet?`)
-      : `${label}? Screen is offline — command will run when it reconnects.`;
+        `If it's still online it goes back to setup the next time it checks in.`
+      : `${ask} this ${noun}?`
+        + (command === 'reboot' && isWeb && !lastKnown?.windows
+            ? `\n\nA website can't restart the ${noun} itself, so this reloads the player.` : '')
+        + (isLive ? '' : `\n\nIt's offline, so this runs when it reconnects.`);
     if (!confirm(note)) return;
     setBusy(command);
     try {
@@ -1321,10 +1374,8 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       }
       showToast(
         isLive
-          ? (lastKnown?.windows
-              ? `${label} sent. The PC picks it up within a minute.`
-              : `${label} queued — tablet picks it up within 3 s`)
-          : `${label} queued for next reconnect`,
+          ? `${label} sent. The ${noun} picks it up when it next checks in.`
+          : `${label} queued. Runs when the ${noun} reconnects.`,
         'ok',
       );
     } catch (e) {
@@ -1371,7 +1422,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       showToast(
         isLive
           ? (next ? 'Product info card on' : 'Product info card off')
-          : (next ? 'Product card will turn on when the tablet reconnects' : 'Product card will turn off when the tablet reconnects'),
+          : `Product card will turn ${next ? 'on' : 'off'} when the ${noun} reconnects`,
         'ok',
       );
     } catch (e) {
@@ -1387,7 +1438,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       showToast(
         isLive
           ? (deg === 0 ? 'Display rotation cleared' : `Display rotated ${deg}°`)
-          : (deg === 0 ? 'Rotation will clear when the tablet reconnects' : `Rotation (${deg}°) will apply when the tablet reconnects`),
+          : (deg === 0 ? `Rotation will clear when the ${noun} reconnects` : `Rotation (${deg}°) will apply when the ${noun} reconnects`),
         'ok',
       );
     } catch (e) {
@@ -1443,7 +1494,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       showToast(
         isLive
           ? (next ? 'Next-video button on' : 'Next-video button off')
-          : (next ? 'Next-video button will show when the tablet reconnects' : 'Next-video button will hide when the tablet reconnects'),
+          : `Next-video button will ${next ? 'show' : 'hide'} when the ${noun} reconnects`,
         'ok',
       );
     } catch (e) {
@@ -1459,7 +1510,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       showToast(
         isLive
           ? (next ? 'Progress bar on' : 'Progress bar off')
-          : (next ? 'Progress bar will show when the tablet reconnects' : 'Progress bar will hide when the tablet reconnects'),
+          : `Progress bar will ${next ? 'show' : 'hide'} when the ${noun} reconnects`,
         'ok',
       );
     } catch (e) {
@@ -1474,7 +1525,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
     try {
       await setScreenExperience(targetDeviceId, { promptPosition: pos });
       showToast(
-        isLive ? `Prompt moved to the ${pos}` : `Prompt will move to the ${pos} when the tablet reconnects`,
+        isLive ? `Prompt moved to the ${pos}` : `Prompt will move to the ${pos} when the ${noun} reconnects`,
         'ok',
       );
     } catch (e) {
@@ -1489,8 +1540,8 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       await setScreenExperience(targetDeviceId, { experienceUrl: url || null });
       showToast(
         url
-          ? (isLive ? 'Guided experience set — tablet will cache + show it' : 'Guided experience set — applies when the tablet reconnects')
-          : (isLive ? 'Guided experience cleared — back to video' : 'Guided experience cleared — applies when the tablet reconnects'),
+          ? (isLive ? `Guided experience set. The ${noun} downloads it, then shows it.` : `Guided experience set. Applies when the ${noun} reconnects.`)
+          : (isLive ? 'Guided experience cleared. Back to video.' : `Guided experience cleared. Applies when the ${noun} reconnects.`),
         'ok',
       );
     } catch (e) {
@@ -1524,8 +1575,8 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       const eta = { fast: '~10 s', normal: '~60 s', slow: '~10 min' }[mode] || '~60 s';
       showToast(
         isLive
-          ? `Refresh queued — tablet picks it up in ${eta}`
-          : `Refresh queued — runs when the tablet reconnects`,
+          ? `Refresh queued. The ${noun} picks it up in ${eta}.`
+          : `Refresh queued. Runs when the ${noun} reconnects.`,
         'ok',
       );
     } catch (e) {
@@ -1555,7 +1606,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       const modes = lastKnown?.supportedModes || [];
       const m = modeId == null ? null : modes.find(x => x.id === modeId);
       const label = !m
-        ? 'Auto (let the box decide)'
+        ? `Auto (let the ${noun} decide)`
         : `${m.w}×${m.h}${m.hz ? ` @ ${Math.round(m.hz)}Hz` : ''}`;
       showToast(
         isLive ? `Resolution → ${label}` : `Resolution will switch to ${label} on reconnect`,
@@ -1667,11 +1718,17 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
           canEdit={canEdit}
           onSave={handleRename}
         />}
+        subtitle={hasHistory && (
+          <>
+            <DeviceTypeTag id={lastKnown.deviceType} size={13} style={{ fontSize: 12, verticalAlign: 'bottom' }} />
+            {modelDetail && ` · ${modelDetail}`}
+          </>
+        )}
         actions={
           <>
             <Button variant="secondary" size="sm" icon={<Icon.play size={12} />}
               disabled={!canEdit || busy === 'restartPlayer'}
-              onClick={() => handleCommand('restartPlayer', 'Restart player')}>
+              onClick={() => handleCommand('restartPlayer', 'Restart the player on', 'Restart')}>
               {busy === 'restartPlayer' ? 'Restarting…' : 'Restart player'}
             </Button>
             <Button variant="secondary" size="sm" icon={<Icon.refresh size={12} />}
@@ -1681,12 +1738,12 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
             </Button>
             <Button variant="secondary" size="sm" icon={<Icon.download size={12} />}
               disabled={!canEdit || busy === 'update'}
-              onClick={() => handleCommand('update', 'Triggered update on')}>
+              onClick={() => handleCommand('update', 'Update')}>
               {busy === 'update' ? 'Updating…' : 'Update'}
             </Button>
             <Button variant="secondary" size="sm" icon={<Icon.trash size={12} />}
               disabled={!canEdit || busy === 'clearCache'}
-              onClick={() => handleCommand('clearCache', 'Clear cache on')}>
+              onClick={() => handleCommand('clearCache', 'Clear the cache on', 'Clear cache')}>
               {busy === 'clearCache' ? 'Clearing…' : 'Clear cache'}
             </Button>
             <Button variant="danger" size="sm" icon={<Icon.close size={12} />}
@@ -1768,7 +1825,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                   variant="secondary" size="sm" icon={<Icon.refresh size={12} />}
                   disabled={!canEdit}
                   onClick={handleRefreshNow}
-                  title="Tells the tablet to re-poll. Useful in Slow mode when you want a push to land before the next 5-minute tick.">
+                  title={`Tells the ${noun} to check in now. Useful in Slow mode, when you want a push to land sooner.`}>
                   Refresh now
                 </Button>
                 <Button
@@ -1852,7 +1909,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                   fontSize: 11.5, color: 'var(--ink-3)',
                 }}>
                   <Icon.warning size={13} />
-                  <span>Screen offline — edits queue and apply when the tablet next reconnects.</span>
+                  <span>Screen offline. Edits are saved and apply when the {noun} reconnects.</span>
                 </div>
               )}
               {/* v0.2.x: heavy-video warning. Amber, mirrors the SyncPicker
@@ -1990,21 +2047,22 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                   </span>
                 } tone={statusValues.health.tone} />
                 <StatusLine label="Last seen" value={statusValues.lastSeen} mono />
-                <StatusLine label="Device" value={statusValues.device} />
-                <StatusLine label="Tier" value={statusValues.tier} mono />
+                <StatusLine label="Model" value={statusValues.device} />
+                {!isWeb && <StatusLine label="Tier" value={statusValues.tier} mono />}
                 <StatusLine label="Orientation" value={statusValues.orientation} />
                 <StatusLine label="Cache" value={statusValues.storage} mono />
-                <StatusLine label="Free disk" value={statusValues.free} mono />
+                {!isWeb && <StatusLine label="Free disk" value={statusValues.free} mono />}
                 {statusValues.pc && <StatusLine label="Windows app" value={statusValues.pc.app} mono />}
-                <StatusLine label={statusValues.pc ? 'Web player' : 'App version'} value={statusValues.appVersion} mono />
+                <StatusLine label={isWeb ? 'Web player' : 'App version'} value={statusValues.appVersion} mono />
                 <StatusLine label="Auto-update" value={statusValues.autoUpdate.label} tone={statusValues.autoUpdate.tone} />
                 {statusValues.pc ? (
                   <>
                     <StatusLine label="Windows" value={statusValues.pc.edition} />
                     <StatusLine label="Graphics" value={statusValues.pc.gpu} />
+                    {statusValues.pc.controllers && <StatusLine label="Controllers" value={statusValues.pc.controllers} />}
                     <StatusLine label="Up for" value={statusValues.pc.uptime} mono />
                   </>
-                ) : (
+                ) : !isWeb && (
                   <>
                     <StatusLine label="Android" value={statusValues.android} mono />
                     <StatusLine label="WebView" value={statusValues.webView} mono />
@@ -2020,18 +2078,24 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
               <PcConsoleCard deviceId={targetDeviceId} screenName={liveScreen?.name || lastKnown?.name} />
             )}
 
+            {hasHistory && (
+              <DeviceTypeCard screen={lastKnown} canEdit={canEdit && canPush} onSet={handleSetDeviceType} />
+            )}
+
             {/* v0.2.16: playlist vs web page (one live URL full screen).
+                The web player (TVs, PCs, browsers) can't show one, so it's
+                left out there, unless it's already on and needs undoing.
                 Keyed on the mode so it remounts once the screen record
                 loads (or the mode changes) and defaultOpen re-evaluates:
                 open on a web screen, collapsed on a playlist one. */}
-            <ContentModeCard
+            {!(isWeb && lastKnown.contentMode !== 'web') && <ContentModeCard
               key={lastKnown?.contentMode || 'pending'}
               screen={lastKnown}
               canEdit={canEdit}
               isLive={isLive}
               onSave={handleSetContentMode}
               onReload={handleReloadWebPage}
-            />
+            />}
 
             {/* v0.1.81: edit region/city/store/concept/screen code from the
                 CMS. Concept drives the splash, so this is where you fix a
@@ -2054,46 +2118,49 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
               const pm = hasHistory ? (lastKnown.pollMode || 'normal') : 'normal';
               return (
                 <CollapsibleCard title="Display & playback" summary={`${audioOn ? 'Audio on' : 'Muted'} · ${pm} poll`}>
-                  <ToggleRow
+                  {/* The web player (TVs, PCs, browsers) has no splash mix,
+                      product card, next button, progress bar or guided
+                      experience, so those rows are left out there. */}
+                  {!isWeb && <ToggleRow
                     label="Mix splash with playlist"
                     sub={inGroup
                       ? `Disabled — screen is in sync group '${lastKnown.syncGroup}'. Mix splash breaks the group's loop math; leave the group to enable.`
                       : (canEdit
                           ? (isLive
                               ? 'Plays the bundled splash between videos. Default on.'
-                              : 'Plays the bundled splash between videos. Saves now, applies when the tablet reconnects.')
+                              : `Plays the bundled splash between videos. Saves now, applies when the ${noun} reconnects.`)
                           : 'Plays the bundled splash between videos. Default on.')}
                     value={inGroup ? false : (hasHistory ? !!lastKnown.mixSplash : true)}
                     onChange={handleMixSplashToggle}
                     disabled={!canEdit || inGroup}
-                  />
+                  />}
               <ToggleRow
                 label="Audio"
                 sub={canEdit
                   ? (isLive
                     ? 'Off (default): muted; videos can opt in via the Content Library. On: every video plays with sound.'
-                    : 'Off (default): muted; videos can opt in via the Content Library. On: every video plays with sound. Applies when the tablet reconnects.')
+                    : `Off (default): muted; videos can opt in via the Content Library. On: every video plays with sound. Applies when the ${noun} reconnects.`)
                   : 'Off by default; videos can opt in via the Content Library.'}
                 value={hasHistory ? !!lastKnown.audioOn : false}
                 onChange={handleAudioToggle}
                 disabled={!canEdit}
               />
-              <ToggleRow
+              {!isWeb && <ToggleRow
                 label="Product info card"
                 sub={canEdit
                   ? (isLive
                     ? 'Shows a tappable price + description card over the video, for products that have tm:rw price/description data.'
-                    : 'Shows a price + description card over the video. Applies when the tablet reconnects.')
+                    : `Shows a price + description card over the video. Applies when the ${noun} reconnects.`)
                   : 'Shows a price + description card over the video for products with tm:rw data.'}
                 value={hasHistory ? !!lastKnown.productCard : false}
                 onChange={handleProductCardToggle}
                 disabled={!canEdit}
-              />
+              />}
               {/* v0.1.98: locked off in a sync group — the server forces it
                   false for members, because one screen skipping ahead would
                   visibly break the lockstep the group exists for. Same
                   greyed-out-and-explain pattern as Mix splash above. */}
-              {(() => {
+              {!isWeb && (() => {
                 const inGroup = hasHistory && !!lastKnown.syncGroup;
                 return (
                   <ToggleRow
@@ -2103,7 +2170,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                       : (canEdit
                         ? (isLive
                           ? 'Shows a tappable “Next ›” on the screen so a customer can skip to the next video.'
-                          : 'Shows a tappable “Next ›” on the screen. Applies when the tablet reconnects.')
+                          : `Shows a tappable “Next ›” on the screen. Applies when the ${noun} reconnects.`)
                         : 'Lets a customer skip to the next video from the screen.')}
                     value={hasHistory ? (!!lastKnown.tapNext && !inGroup) : false}
                     onChange={handleTapNextToggle}
@@ -2116,30 +2183,32 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                   independent flag, and deliberately NOT sync-group-locked the
                   way Next-video is: the bar doesn't drive playback, and group
                   members share a position, so their bars agree. */}
-              <ToggleRow
+              {!isWeb && <ToggleRow
                 label="Progress bar"
                 sub={canEdit
                   ? (isLive
                     ? 'Shows a slim bar along the bottom of the video with how far through it is.'
-                    : 'Shows a slim bar along the bottom of the video. Applies when the tablet reconnects.')
+                    : `Shows a slim bar along the bottom of the video. Applies when the ${noun} reconnects.`)
                   : 'Shows how far through the current video the screen is.'}
                 value={hasHistory ? !!lastKnown.progressBar : false}
                 onChange={handleProgressBarToggle}
                 disabled={!canEdit}
-              />
-              <ExperienceRow
+              />}
+              {!isWeb && <ExperienceRow
                 value={hasHistory ? (lastKnown.experienceUrl || '') : ''}
                 onChange={handleSetExperience}
                 position={hasHistory ? (lastKnown.experiencePromptPos || 'top') : 'top'}
                 onPositionChange={handleExperiencePosition}
                 disabled={!canEdit}
                 isLive={isLive}
-              />
+                noun={noun}
+              />}
               <PollModeRow
                 value={hasHistory ? (lastKnown.pollMode || 'normal') : 'normal'}
                 onChange={handlePollModeChange}
                 disabled={!canEdit}
                 isLive={isLive}
+                noun={noun}
               />
             </CollapsibleCard>
               );
@@ -2180,8 +2249,9 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
             )}
 
             {/* v0.1.74: device logs — request the tablet's latest log
-                buffer on demand + read what it's already shipped. */}
-            <Card padding={14}>
+                buffer on demand + read what it's already shipped. The web
+                player doesn't send any. */}
+            {!isWeb && <Card padding={14}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-1)' }}>Device logs</div>
@@ -2195,7 +2265,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                   View logs
                 </Button>
               </div>
-            </Card>
+            </Card>}
 
             {/* v0.1.76: the Restart player / Reboot / Update / Clear cache /
                 Unregister commands live in the page header as plain buttons,
@@ -2203,7 +2273,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                 still confirms (and, when offline, queues) via handleCommand. */}
             {canEdit && !isLive && (
               <div style={{ fontSize: 11, color: 'var(--ink-4)', padding: '0 2px' }}>
-                Screen offline — header commands queue and run when the tablet reconnects.
+                Screen offline. The buttons at the top run when the {noun} reconnects.
               </div>
             )}
           </div>

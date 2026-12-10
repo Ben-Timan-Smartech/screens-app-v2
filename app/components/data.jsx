@@ -63,6 +63,31 @@ const MOCK_ACTIVITY = [
 // blow up; it just means "no demo placeholders, only real tablets".
 const MOCK_SCREENS_STORE = [];
 
+// What kind of device each screen is. The server works it out from what the
+// device reports (DEVICE_TYPES in serve.py, same ids) or takes what staff set
+// on the screen's page; this is only how the CMS shows it. `noun` is what to
+// call one device in a sentence, for types where that's plain.
+const DEVICE_TYPES = [
+  { id: 'tablet',         label: 'Tablet',         one: 'tablet',         many: 'tablets',         noun: 'tablet', icon: 'tablet',  hint: 'A touchscreen running our Android app.' },
+  { id: 'android-box',    label: 'Android box',    one: 'Android box',    many: 'Android boxes',   noun: 'box',    icon: 'box',     hint: 'A small box, usually plugged into a TV.' },
+  { id: 'samsung-tv',     label: 'Samsung TV',     one: 'Samsung TV',     many: 'Samsung TVs',     noun: 'TV',     icon: 'tv',      hint: 'A TV showing our website in its own browser.' },
+  { id: 'windows-pc',     label: 'Windows PC',     one: 'Windows PC',     many: 'Windows PCs',     noun: 'PC',     icon: 'pc',      hint: 'A PC running our Windows app.' },
+  { id: 'windows-laptop', label: 'Windows laptop', one: 'Windows laptop', many: 'Windows laptops', noun: 'laptop', icon: 'laptop',  hint: 'A laptop running our Windows app.' },
+  { id: 'web',            label: 'Web browser',    one: 'web browser',    many: 'web browsers',    noun: 'screen', icon: 'globe',   hint: 'Our website, open in a browser.' },
+  { id: 'android',        label: 'Android device', one: 'Android device', many: 'Android devices', noun: 'screen', icon: 'device',  hint: "We don't recognise this model. Pick what it is." },
+];
+const deviceTypeOf = (id) => DEVICE_TYPES.find((t) => t.id === id) || DEVICE_TYPES[DEVICE_TYPES.length - 1];
+
+// [{ type, n }] for a list of screen rows, most common first.
+const countDeviceTypes = (rows) => DEVICE_TYPES
+  .map((type) => ({ type, n: rows.filter((r) => r.deviceType === type.id).length }))
+  .filter((c) => c.n > 0)
+  .sort((a, b) => b.n - a.n);
+
+// "65 tablets · 9 Android boxes". Only breaks over a line between the two.
+const deviceTypeSummary = (rows) => countDeviceTypes(rows)
+  .map(({ type, n }) => `${n} ${n === 1 ? type.one : type.many}`.replaceAll(' ', '\u00a0')).join(' · ');
+
 /**
  * Convert a live screen record (from /api/screens) into the screen-row
  * shape the CMS views expect. Used everywhere a fleet view is rendered.
@@ -90,6 +115,7 @@ const liveScreenToRow = (ls) => {
     name:       (ls.nameSetByOperator && ls.name) ? ls.name
                   : (loc.screenCode || ls.name || 'Unnamed screen'),
     appVersion: ls.appVersion || null,
+    deviceType: deviceTypeOf(ls.deviceType).id,
     // A PC running tm:rw Screens for Windows: {app, edition, gpu, uptimeSec}.
     windows:    ls.windows || null,
     // v0.2.22: 'on' | 'off' (accessibility setting off) | 'old' (player too
@@ -262,4 +288,4 @@ const heavyBadge = (v) => {
   return null;
 };
 
-Object.assign(window, { MOCK_BRANDS, MOCK_STORES, MOCK_VIDEOS, MOCK_ACTIVITY, MOCK_SCREENS_STORE, MOCK_SCHEDULES, MOCK_USERS, ROLE_LABEL, LOCATION_TAXONOMY, liveScreenToRow, allStores, isOfficeStore, heavyReasons, isHeavy, heavyBadge });
+Object.assign(window, { MOCK_BRANDS, MOCK_STORES, MOCK_VIDEOS, MOCK_ACTIVITY, MOCK_SCREENS_STORE, MOCK_SCHEDULES, MOCK_USERS, ROLE_LABEL, LOCATION_TAXONOMY, DEVICE_TYPES, deviceTypeOf, countDeviceTypes, deviceTypeSummary, liveScreenToRow, allStores, isOfficeStore, heavyReasons, isHeavy, heavyBadge });

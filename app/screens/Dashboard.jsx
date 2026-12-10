@@ -110,11 +110,15 @@ const ScreenTile = ({ screen }) => {
       </div>
       {/* Info band */}
       <div style={{ padding: '10px 12px 12px', display: 'flex', flexDirection: 'column', gap: 3 }}>
-        <div style={{
-          fontSize: 13, fontWeight: 500, color: 'var(--ink-1)',
-          letterSpacing: '-0.01em',
-          overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-        }}>{screen.name}</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <div style={{
+            flex: 1, minWidth: 0,
+            fontSize: 13, fontWeight: 500, color: 'var(--ink-1)',
+            letterSpacing: '-0.01em',
+            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+          }}>{screen.name}</div>
+          <DeviceTypeTag id={screen.deviceType} style={{ flexShrink: 0 }} />
+        </div>
         <div style={{
           fontSize: 11, color: 'var(--ink-3)', display: 'flex', alignItems: 'center', gap: 6,
           overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
@@ -237,7 +241,7 @@ const Dashboard = () => {
             {fleetLoading
               ? 'Checking screens…'
               : total === 0
-                ? 'No screens registered yet — install the player on a tablet and complete the onboarding wizard.'
+                ? 'No screens registered yet. Install the player on a device to add one.'
                 : online === 0
                   ? `${total} screen${total === 1 ? '' : 's'} registered · none on air right now.`
                   : `${online} of ${total} screens on air. Push from the library and it lands within seconds.`}
@@ -271,7 +275,7 @@ const Dashboard = () => {
           <DashStat
             label="Fleet total"
             value={total}
-            sub={total > 0 ? 'Registered tablets' : 'Install the player on a tablet'}
+            sub={total > 0 ? deviceTypeSummary(fleet) : 'Install the player on a device'}
           />
         </div>
 
@@ -313,7 +317,7 @@ const Dashboard = () => {
                 background: 'var(--ink-10)', color: 'var(--ink-4)', fontSize: 13,
               }}>
                 No screens registered yet.
-                <div style={{ marginTop: 6, fontSize: 12 }}>Install the player on a tablet and complete onboarding — it appears here on first heartbeat.</div>
+                <div style={{ marginTop: 6, fontSize: 12 }}>Install the player on a device and it shows up here.</div>
               </div>
             ) : (
               <div style={{

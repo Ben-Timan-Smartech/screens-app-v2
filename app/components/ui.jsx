@@ -81,6 +81,10 @@ const Icon = {
   logout: (p) => <I {...p} d="M6 3.5h-3a1 1 0 00-1 1v7a1 1 0 001 1h3M9 10.5l3-2.5-3-2.5M12 8H6" />,
   star: (p) => <I {...p} d="M8 2l1.8 4 4.2.4-3.2 2.9 1 4.2L8 11l-3.8 2.5 1-4.2-3.2-2.9L6.2 6L8 2z" />,
   tablet: (p) => <I {...p} d={<><rect x="2" y="3" width="12" height="10" rx="1.5"/><circle cx="8" cy="11" r="0.6" fill="currentColor" stroke="none"/></>} />,
+  tv: (p) => <I {...p} d={<><rect x="1.5" y="3" width="13" height="8.5" rx="1"/><path d="M5 13.5h6"/></>} />,
+  box: (p) => <I {...p} d={<><rect x="2" y="6" width="12" height="5" rx="1.2"/><circle cx="11.3" cy="8.5" r="0.7" fill="currentColor" stroke="none"/><path d="M4.5 8.5h3M4 11v1.2M12 11v1.2"/></>} />,
+  pc: (p) => <I {...p} d={<><rect x="1.5" y="4" width="8.5" height="6" rx="0.8"/><path d="M4 12.5h3.5M5.75 10v2.5"/><rect x="11.5" y="3" width="3" height="10" rx="0.6"/></>} />,
+  laptop: (p) => <I {...p} d={<><rect x="3" y="3.5" width="10" height="7" rx="0.8"/><path d="M1.5 12.8h13"/></>} />,
   moon: (p) => <I {...p} d="M13 9.5A5.5 5.5 0 016.5 3a5.5 5.5 0 100 11c1.7 0 3.2-.8 4.2-2A5.5 5.5 0 0013 9.5z" />,
   sun: (p) => <I {...p} d={<><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M14.5 8H13M3 8H1.5M12.5 3.5l-1 1M4.5 11.5l-1 1M12.5 12.5l-1-1M4.5 4.5l-1-1"/></>} />,
 };
@@ -657,6 +661,18 @@ const setScreenName = async (deviceId, name) => {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || `rename failed: ${res.status}`);
   }
+  return res.json();
+};
+
+// setDeviceType: POST /api/screens/device-type. Says what one or more
+// screens are ('tablet', 'android-box', …); null goes back to automatic.
+const setDeviceType = async (deviceIds, deviceType) => {
+  const res = await fetch('/api/screens/device-type', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceIds, deviceType }),
+  });
+  if (!res.ok) throw new Error(`device type failed: ${res.status}`);
   return res.json();
 };
 
@@ -1250,6 +1266,22 @@ const Chip = ({ children, tone = 'neutral', size = 'sm', style }) => {
   );
 };
 
+// What a screen is: icon and name ("Android box"). `id` is the deviceType
+// from a screen row. See DEVICE_TYPES in data.jsx.
+const DeviceTypeTag = ({ id, size = 12, className, style }) => {
+  const type = deviceTypeOf(id);
+  const TypeIcon = Icon[type.icon];
+  return (
+    <span className={className} title={type.hint} style={{
+      display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0,
+      fontSize: 11, color: 'var(--ink-3)', whiteSpace: 'nowrap', ...style,
+    }}>
+      <span style={{ display: 'flex', flexShrink: 0 }}><TypeIcon size={size} /></span>
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{type.label}</span>
+    </span>
+  );
+};
+
 // ─────────────────────────────────────────────────────────────
 // Button — primary / secondary / ghost
 // ─────────────────────────────────────────────────────────────
@@ -1781,7 +1813,7 @@ const PageHeader = ({ title, subtitle, crumbs, actions, kicker }) => {
   return (
   <header style={{
     minHeight: 'var(--header-h)',
-    padding: compact ? '12px 16px' : '0 24px',
+    padding: compact ? '12px 16px' : '6px 24px',
     borderBottom: 'var(--border)',
     display: 'flex',
     alignItems: compact ? 'flex-start' : 'center',
@@ -1914,7 +1946,7 @@ const StatCard = ({ label, value, delta, tone, sub }) => (
 
 // Export all globally for cross-file use
 Object.assign(window, {
-  Icon, StatusDot, Chip, Button, Input, BrandMark, Thumbnail,
+  Icon, StatusDot, Chip, DeviceTypeTag, Button, Input, BrandMark, Thumbnail,
   Sidebar, SidebarItem, PageHeader, AppShell, Card, StatCard, BetaTag,
   seed, brandPalettes, navigate, getRoute, useRoute, useDarkMode,
   useViewport, useDrawer,
@@ -1922,7 +1954,7 @@ Object.assign(window, {
   setScreenProductCard, setScreenRotation, setScreenContentMode,
   setScreenExperience, setScreenTapNext, setScreenProgressBar,
   useExperiences, uploadExperience, deleteExperience,
-  setScreenAudio, setScreenPollMode, setScreenSyncGroup, setScreenDisplayMode, setScreenName, setScreenLocation, calibrateSyncGroup, setVideoDefaultUnmute, uploadVideo,
+  setScreenAudio, setScreenPollMode, setScreenSyncGroup, setScreenDisplayMode, setScreenName, setScreenLocation, setDeviceType, calibrateSyncGroup, setVideoDefaultUnmute, uploadVideo,
   setScreenPlaylist, PushPicker,
   addStore, updateStore, deleteStore, refreshStoresFromServer,
 });

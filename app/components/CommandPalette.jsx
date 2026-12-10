@@ -125,9 +125,9 @@ const buildCommands = () => [
   {
     id: 'nav.screens',
     label: 'Go to Screens',
-    hint: 'All registered tablets',
-    description: 'Every tablet + TV box that has ever called home. Shows online/offline state, current playlist, sync group.',
-    keywords: 'tablets devices fleet',
+    hint: 'All registered screens',
+    description: 'Every tablet, Android box, TV and PC that has ever checked in. Shows online/offline state, current playlist, sync group.',
+    keywords: 'tablets boxes tvs pcs laptops devices fleet',
     perm: 'screens.view',
     run: () => navigate('/screens'),
   },
@@ -177,7 +177,7 @@ const buildCommands = () => [
     keywords: 'screen detail tablet open',
     perm: 'screens.view',
     needs: { type: 'screen', label: 'Which screen?',
-             hint: 'Pick a registered tablet from the fleet.' },
+             hint: 'Pick a registered screen from the fleet.' },
     run: (s) => navigate(`/screens/${encodeURIComponent(s.location?.storeId || 'unassigned')}/${encodeURIComponent(s.deviceId)}`),
   },
   {
@@ -240,7 +240,7 @@ const buildCommands = () => [
     keywords: 'force poll refresh sync nudge',
     perm: 'screens.command',
     needs: { type: 'screen', label: 'Refresh which screen?',
-             hint: 'The chosen tablet picks up changes on its next tick.' },
+             hint: 'The chosen screen picks up changes on its next tick.' },
     run: async (s) => {
       try {
         await sendScreenCommand(s.deviceId, 'refresh');
@@ -250,13 +250,13 @@ const buildCommands = () => [
   },
   {
     id: 'act.update-screen',
-    label: 'Update player APK on a screen…',
-    hint: 'Push the latest tablet build',
-    description: 'Tells the chosen tablet to check for a newer APK and self-update. Same flow as the 6-hour automatic check, just triggered now.',
+    label: 'Update the player on a screen…',
+    hint: 'Push the latest player version',
+    description: 'Tells the chosen screen to check for a newer player and install it now.',
     keywords: 'apk update tablet install build',
     perm: 'screens.command',
     needs: { type: 'screen', label: 'Update which screen?',
-             hint: 'Updater runs immediately; tablet self-installs on success.' },
+             hint: 'The update runs straight away.' },
     run: async (s) => {
       try {
         await sendScreenCommand(s.deviceId, 'update');
@@ -303,7 +303,7 @@ const buildCommands = () => [
     id: 'diag.crashes',
     label: 'Open crash log',
     hint: '/api/crashes in a new tab',
-    description: 'Tablet uncaught-exception reports — stack trace, app version, device, last 40 log lines per crash. Use after a screen has gone dark unexpectedly.',
+    description: 'Crash reports from the Android player: stack trace, app version, device, last 40 log lines per crash. Use after a screen has gone dark unexpectedly.',
     keywords: 'errors debug crash exception stack',
     perm: 'activity.view',
     run: () => window.open('/api/crashes', '_blank'),
@@ -331,7 +331,7 @@ const buildCommands = () => [
   {
     id: 'pref.apk',
     label: 'Download player APK',
-    hint: 'For Android tablets / TV boxes',
+    hint: 'For tablets and Android boxes',
     description: 'Direct download of the latest player APK. Pick the modern build for arm64 hardware (most retail tablets); /apk/legacy if you\'re on an older armv7 box like a TX3 Mini.',
     keywords: 'install apk android download tablet',
     perm: null,

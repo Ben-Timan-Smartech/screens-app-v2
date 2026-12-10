@@ -6,7 +6,7 @@
 const AutoUpdateFlag = ({ s }) => {
   if (s.autoUpdate === 'on') return null;
   const why = s.autoUpdate === 'off'
-    ? 'The auto-update accessibility setting is off on this tablet. Turn it on in Device admin.'
+    ? `The auto-update accessibility setting is off on this ${deviceTypeOf(s.deviceType).noun}. Turn it on in Device admin.`
     : `This player can't finish an update by itself. Update it to v${s.autoUpdateMinApp || '0.2.22'} or later from the CMS.`;
   return (
     <span title={`No automatic updates. ${why}`} style={{ flexShrink: 0 }}>
@@ -78,12 +78,15 @@ const ScreenCard = ({ s, selected, onToggle, onOpen }) => {
         {s.playing ? `Playing · ${s.playing}` : statusLabel}
         {s.status !== 'online' && s.status !== 'updating' && ` · ${s.lastSeen}`}
       </div>
-      {/* v0.1.81: concept shown as its own line (removed from the name). */}
-      {s.concept && (
-        <div style={{ fontSize: 10.5, color: 'var(--ink-4)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {s.concept}
-        </div>
-      )}
+      {/* What it is, then its concept (v0.1.81: no longer in the name). */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, minWidth: 0 }}>
+        <DeviceTypeTag id={s.deviceType} style={{ flexShrink: 0 }} />
+        {s.concept && (
+          <span style={{ fontSize: 11, color: 'var(--ink-4)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            · {s.concept}
+          </span>
+        )}
+      </div>
     </div>
   );
 };
@@ -138,12 +141,14 @@ const ScreenRow = ({ s, selected, onToggle, onOpen }) => {
           {s.playing ? `Playing · ${s.playing}` : statusLabel}
           {s.status !== 'online' && s.status !== 'updating' && s.lastSeen ? ` · ${s.lastSeen}` : ''}
         </div>
+        <DeviceTypeTag id={s.deviceType} className="scr-mobile-only" style={{ marginTop: 3 }} />
       </div>
+      <DeviceTypeTag id={s.deviceType} className="scr-mobile-hide" style={{ width: 118, flexShrink: 0 }} />
       {/* v0.1.81: concept as its own column (no longer glued onto the name). */}
       <span className="scr-mobile-hide" title="Concept" style={{ fontSize: 11, color: 'var(--ink-3)', width: 96, textAlign: 'right', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
         {s.concept || '—'}
       </span>
-      <div className="scr-mobile-hide" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--ink-4)' }}>
+      <div className="scr-mobile-hide" style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6, fontSize: 11, color: 'var(--ink-4)', width: 54, flexShrink: 0 }}>
         {s.orient === 'portrait' ? <Icon.device size={11} /> : <Icon.deviceLand size={11} />}
         <span className="tnum">{s.tier}</span>
       </div>
@@ -156,6 +161,34 @@ const ScreenRow = ({ s, selected, onToggle, onOpen }) => {
       <span className="tnum scr-mobile-hide" style={{ fontSize: 11, color: 'var(--ink-3)', width: 70, textAlign: 'right' }}>{s.brand || '—'}</span>
       <Icon.chevR size={13} />
     </button>
+  );
+};
+
+// How many of each device type there are. Click one to see only those.
+const DeviceTypeFilter = ({ screens, value, onChange }) => {
+  const counts = countDeviceTypes(screens);
+  if (counts.length === 0) return null;
+  const pill = (id, body) => {
+    const on = value === id;
+    return (
+      <button key={id} onClick={() => onChange(on ? 'all' : id)} aria-pressed={on}
+        style={{
+          display: 'inline-flex', alignItems: 'center', gap: 6,
+          padding: '5px 11px', borderRadius: 999, fontSize: 12, fontWeight: 500,
+          border: on ? '1px solid var(--ink-0)' : 'var(--border-strong)',
+          background: on ? 'var(--ink-0)' : 'var(--ink-10)',
+          color: on ? 'var(--on-accent)' : 'var(--ink-2)', cursor: 'pointer',
+        }}>{body}</button>
+    );
+  };
+  return (
+    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 14 }}>
+      {counts.length > 1 && pill('all', <>All <span className="tnum" style={{ opacity: 0.65 }}>{screens.length}</span></>)}
+      {counts.map(({ type, n }) => {
+        const TypeIcon = Icon[type.icon];
+        return pill(type.id, <><TypeIcon size={13} /> {type.label} <span className="tnum" style={{ opacity: 0.65 }}>{n}</span></>);
+      })}
+    </div>
   );
 };
 
@@ -193,6 +226,21 @@ const ScreensStoreView = ({ storeId }) => {
     } finally {
       setBulkBusy(false);
       setPendingCmd(null);
+    }
+  };
+  // Say what all the selected screens are ('' = work it out automatically).
+  const canSetType = can(auth.user || {}, 'screens.push');
+  const runSetType = async (id) => {
+    setBulkBusy(true);
+    try {
+      const res = await setDeviceType(Array.from(selected), id || null);
+      const n = res.screensTargeted;
+      showToast(`${n} screen${n === 1 ? '' : 's'} set to ${id ? deviceTypeOf(id).label : 'automatic'}`, 'ok');
+      setSelected(new Set());
+    } catch (e) {
+      showToast(`Device type failed: ${e.message}`, 'err');
+    } finally {
+      setBulkBusy(false);
     }
   };
   // v0.1.56: list view is now the default. Persist the choice across
@@ -238,17 +286,22 @@ const ScreensStoreView = ({ storeId }) => {
   React.useEffect(() => {
     if (conceptFilter !== 'all' && !concepts.includes(conceptFilter)) setConceptFilter('all');
   }, [concepts, conceptFilter]);
-  // Free-text search over name / concept / currently-playing content.
+  // Device type: the pills under the stats. 'all' = no filter.
+  const [typeFilter, setTypeFilter] = React.useState('all');
+  React.useEffect(() => {
+    if (typeFilter !== 'all' && !screens.some(s => s.deviceType === typeFilter)) setTypeFilter('all');
+  }, [screens, typeFilter]);
+  // Free-text search over name / concept / device / currently-playing content.
   // Kept in-memory (resets per visit) like the concept filter above.
   const [query, setQuery] = React.useState('');
   const visibleScreens = React.useMemo(() => {
-    const byConcept = conceptFilter === 'all' ? sortedScreens : sortedScreens.filter(s => s.concept === conceptFilter);
     const q = query.trim().toLowerCase();
-    if (!q) return byConcept;
-    return byConcept.filter(s =>
-      [s.name, s.concept, s.playing].some(f => (f || '').toLowerCase().includes(q)),
-    );
-  }, [sortedScreens, conceptFilter, query]);
+    return sortedScreens.filter(s =>
+      (conceptFilter === 'all' || s.concept === conceptFilter)
+      && (typeFilter === 'all' || s.deviceType === typeFilter)
+      && (!q || [s.name, s.concept, s.playing, deviceTypeOf(s.deviceType).label]
+        .some(f => (f || '').toLowerCase().includes(q))));
+  }, [sortedScreens, conceptFilter, typeFilter, query]);
   // v0.1.57: read viewport so the in-store grid + stats strip
   // collapse on mobile (≤640 px). Previously the grid hard-coded
   // 4 columns, which produced 80-px-wide tiles on a phone.
@@ -341,6 +394,8 @@ const ScreensStoreView = ({ storeId }) => {
           })()}
         </div>
 
+        <DeviceTypeFilter screens={screens} value={typeFilter} onChange={setTypeFilter} />
+
         {screens.length === 0 ? (
           <div style={{ padding: '60px 16px', border: 'var(--border)', borderRadius: 12, textAlign: 'center', color: 'var(--ink-4)' }}>
             {fleetLoading ? (
@@ -348,7 +403,7 @@ const ScreensStoreView = ({ storeId }) => {
             ) : (
               <>
                 <div style={{ fontSize: 14, color: 'var(--ink-2)', marginBottom: 6 }}>No screens registered at this store yet</div>
-                <div style={{ fontSize: 12 }}>Install the player on a tablet, point it at this server, and pick {store.name} as the store during onboarding.</div>
+                <div style={{ fontSize: 12 }}>Install the player on a device and pick {store.name} as its store.</div>
               </>
             )}
           </div>
@@ -357,8 +412,8 @@ const ScreensStoreView = ({ storeId }) => {
             {query.trim()
               ? <>No screens match “{query.trim()}”.
                   <button onClick={() => setQuery('')} style={{ marginLeft: 8, color: 'var(--ink-2)', textDecoration: 'underline', cursor: 'pointer' }}>Clear search</button></>
-              : <>No screens with concept “{conceptFilter}”.
-                  <button onClick={() => setConceptFilter('all')} style={{ marginLeft: 8, color: 'var(--ink-2)', textDecoration: 'underline', cursor: 'pointer' }}>Clear filter</button></>}
+              : <>No screens match these filters.
+                  <button onClick={() => { setConceptFilter('all'); setTypeFilter('all'); }} style={{ marginLeft: 8, color: 'var(--ink-2)', textDecoration: 'underline', cursor: 'pointer' }}>Clear filters</button></>}
           </div>
         ) : viewMode === 'list' ? (
           <div style={{ border: 'var(--border)', borderRadius: 12, background: 'var(--ink-10)', overflow: 'hidden' }}>
@@ -399,6 +454,7 @@ const ScreensStoreView = ({ storeId }) => {
             background: 'var(--ink-0)', color: 'var(--on-accent)',
             borderRadius: 10, padding: '8px 8px 8px 16px',
             display: 'flex', alignItems: 'center', gap: 12,
+            flexWrap: isMobile ? 'wrap' : 'nowrap', width: isMobile ? 'calc(100% - 24px)' : 'max-content',
             boxShadow: '0 8px 24px rgba(9,9,11,0.18)',
             zIndex: 5,
           }}>
@@ -436,6 +492,16 @@ const ScreensStoreView = ({ storeId }) => {
                       <button onClick={() => setPendingCmd('reboot')} title="Restart the player on the selected screens" style={barBtn}>Reboot</button>
                     </>
                   )}
+                  {canSetType && (
+                    <select value="" disabled={bulkBusy} aria-label="Set device type"
+                      title="Say what the selected screens are"
+                      onChange={(e) => runSetType(e.target.value === 'auto' ? '' : e.target.value)}
+                      style={{ ...barBtn, border: 'none', height: 30 }}>
+                      <option value="" disabled>Device type…</option>
+                      <option value="auto">Automatic</option>
+                      {DEVICE_TYPES.filter((t) => t.id !== 'android').map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+                    </select>
+                  )}
                   {/* Content is chosen in the library, then pushed to screens via
                       the PushPicker. Jump there so the operator can tick videos. */}
                   <button onClick={() => navigate('/library')} style={barBtn}>Push content →</button>
@@ -459,7 +525,7 @@ const StoresIndex = () => {
     const inStore = fleet.filter(x => x.storeId === s.id);
     const online = inStore.filter(x => x.status === 'online').length;
     const offline = inStore.filter(x => x.status === 'offline').length;
-    return { ...s, total: inStore.length, online, warn: 0, offline };
+    return { ...s, total: inStore.length, online, warn: 0, offline, devices: deviceTypeSummary(inStore) };
   });
   const totalScreens = fleet.length;
   // Region count comes from the actual taxonomy values present in
@@ -518,6 +584,7 @@ const StoresIndex = () => {
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-1)' }}>{store.name}</div>
                   <div style={{ fontSize: 11, color: 'var(--ink-4)', marginTop: 1 }}>{store.kind === 'office' ? 'Office · ' : ''}{store.city} · {store.country} · {store.region}</div>
+                  {store.devices && <div style={{ fontSize: 11, color: 'var(--ink-3)', marginTop: 2 }}>{store.devices}</div>}
                 </div>
                 <div className="scr-mobile-hide" style={{ display: 'flex', gap: 12, fontSize: 12, color: 'var(--ink-3)' }}>
                   <span className="tnum"><span style={{ color: 'var(--ok)' }}>●</span> {store.online} online</span>
