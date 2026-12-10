@@ -6986,6 +6986,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             })
             return
 
+        # A PC's staff menu reads the screen's own playlist here, to edit it
+        # and send it back to POST .../playlist. Not /api/state: that hands
+        # out the screen's waiting commands, and dresses the items up for
+        # playing. Only with the screen's own device secret.
+        m_pl = re.match(r"^/api/screens/([^/]+)/playlist$", path)
+        if m_pl:
+            device_id = urllib.parse.unquote(m_pl.group(1))
+            with _STATE_LOCK:
+                expected = (_screens.get(device_id) or {}).get("deviceSecret") or ""
+                provided = self.headers.get("X-Device-Secret") or ""
+                allowed = bool(expected) and hmac.compare_digest(
+                    provided.encode("utf-8"), expected.encode("utf-8"))
+                if allowed:
+                    group = (_per_screen.get(device_id) or {}).get("syncGroup")
+                    ev = _event_holding(device_id)
+                    out = {
+                        "screenId": device_id,
+                        "items": _own_items(device_id),
+                        # Saving changes every screen in the group.
+                        "groupScreens": sum(1 for s in _per_screen.values()
+                                            if s.get("syncGroup") == group) if group else 1,
+                        # What's saved plays once this event ends.
+                        "event": (ev.get("name") or "An event") if ev else None,
+                    }
+            if not allowed:
+                self._send_json({"error": "bad_device_secret"}, status=403)
+                return
+            self._send_json(out)
+            return
+
         if path == "/api/state":
             # Per-screen state when ?screenId=<deviceId>; otherwise return a
             # synthetic "default" state (used by the CMS to show "current

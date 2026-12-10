@@ -19,6 +19,10 @@ os.environ.setdefault("SCREENS_USERS_PATH", os.path.join(_STATE, "users.json"))
 
 import serve  # noqa: E402
 
+# Other test files stub these on serve.Handler and then delete them, which
+# removes the real methods for any test that runs later. Keep the real ones.
+_REAL_AUTH = {n: serve.Handler.__dict__[n] for n in ("_current_user", "_require_perm")}
+
 INSTALLER = "tmrw.Screens.for.Windows_0.1.1_x64-setup.exe"
 RELEASE = {
     "tag_name": "v0.1.1",
@@ -162,6 +166,8 @@ class WindowsRoutes(unittest.TestCase):
 class WindowsHeartbeat(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        for name, fn in _REAL_AUTH.items():
+            setattr(serve.Handler, name, fn)
         cls.httpd = serve.ThreadedServer(("127.0.0.1", 0), serve.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
@@ -187,6 +193,89 @@ class WindowsHeartbeat(unittest.TestCase):
         self.assertEqual(serve._screens[device]["windows"], {
             "app": "0.1.0", "edition": "Windows 11 Pro", "gpu": "GTX 1650", "uptimeSec": 120,
         })
+
+    # ── A PC's staff menu choosing what plays ──
+
+    def playlist(self, device, secret=None, items=None):
+        headers = {"Content-Type": "application/json"}
+        if secret is not None:
+            headers["X-Device-Secret"] = secret
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        path = f"/api/screens/{device}/playlist"
+        if items is None:
+            c.request("GET", path, headers=headers)
+        else:
+            c.request("POST", path, json.dumps({"items": items, "mode": "replace"}), headers)
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        return r.status, json.loads(body) if r.status == 200 else None
+
+    def screen(self, device, group=None, items=()):
+        with serve._STATE_LOCK:
+            serve._screens[device] = {"deviceId": device, "name": device, "deviceSecret": "s-" + device}
+            st = serve._ensure_screen_state(device)
+            st["items"], st["syncGroup"] = list(items), group
+            st["pendingCommands"] = [{"command": "reboot", "at": 1}]
+            self.addCleanup(serve._per_screen.pop, device, None)
+            self.addCleanup(serve._screens.pop, device, None)
+        return st
+
+    def test_the_content_page_is_served(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", "/pc/content.html?screen=web-t-a")
+        r = c.getresponse()
+        body = r.read().decode("utf-8")
+        c.close()
+        self.assertEqual((r.status, r.getheader("Cache-Control")), (200, "no-cache"))
+        # The app waits for this title, and catches these two addresses.
+        for needed in ("'Content ready'", "'/pc/menu'", "'/pc/close'"):
+            self.assertIn(needed, body)
+
+    def test_playlist_needs_the_screens_own_secret(self):
+        self.screen("web-t-a")
+        self.screen("web-t-b")
+        for secret in (None, "", "wrong", "s-web-t-b"):
+            self.assertEqual(self.playlist("web-t-a", secret)[0], 403, secret)
+        self.assertEqual(self.playlist("web-t-nobody", "")[0], 403)
+        self.assertEqual(self.playlist("web-t-a", "s-web-t-a")[0], 200)
+
+    def test_playlist_reads_the_stored_items_and_leaves_commands_waiting(self):
+        item = {"id": "v-1", "title": "One", "url": "/media/one"}
+        st = self.screen("web-t-a", items=[item])
+        self.assertEqual(self.playlist("web-t-a", "s-web-t-a")[1], {
+            "screenId": "web-t-a", "items": [item], "groupScreens": 1, "event": None})
+        self.assertEqual([c["command"] for c in st["pendingCommands"]], ["reboot"])
+
+    def test_playlist_says_how_many_screens_share_it(self):
+        self.screen("web-t-a", group="g1")
+        self.screen("web-t-b", group="g1")
+        self.screen("web-t-c", group="g2")
+        self.assertEqual(self.playlist("web-t-a", "s-web-t-a")[1]["groupScreens"], 2)
+
+    def test_playlist_during_an_event_or_a_content_test(self):
+        own = [{"id": "own", "url": "/media/own"}]
+        st = self.screen("web-t-a", items=[{"id": "test", "url": "/media/test"}])
+        st["_previewSnapshot"] = {"items": own}
+        got = self.playlist("web-t-a", "s-web-t-a")[1]
+        self.assertEqual((got["items"], got["event"]), (own, None))
+        del st["_previewSnapshot"]
+        ev = {"id": "e1", "name": "Launch", "state": "active", "snapshots": {"web-t-a": {"items": own}}}
+        with serve._STATE_LOCK:
+            serve._events.append(ev)
+        self.addCleanup(serve._events.remove, ev)
+        got = self.playlist("web-t-a", "s-web-t-a")[1]
+        self.assertEqual((got["items"], got["event"]), (own, "Launch"))
+
+    def test_a_pc_saves_its_own_playlist(self):
+        st = self.screen("web-t-a")
+        was = st["revision"]
+        items = [{"id": "v-2", "title": "Two", "url": "/media/two"}]
+        self.assertEqual(self.playlist("web-t-a", "wrong", items)[0], 403)
+        status, body = self.playlist("web-t-a", "s-web-t-a", items)
+        self.assertEqual((status, body["ok"]), (200, True))
+        self.assertEqual(st["items"], items)
+        self.assertGreater(st["revision"], was)
 
 
 if __name__ == "__main__":

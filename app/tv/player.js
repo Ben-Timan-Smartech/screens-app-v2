@@ -25,7 +25,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'web-1.3.3';
+  var VERSION = 'web-1.3.4';
   var FLAVOR = 'web';
 
   // ── On a Windows PC ─────────────────────────────────────────────────
@@ -448,6 +448,15 @@
         pollTimer = setTimeout(poll, state.online ? state.pollMs : 15000);
       });
   }
+
+  // A PC's staff menu saved a new playlist (app/pc/content.html, in another
+  // window of the app): get it now. A poll already under way may have missed it.
+  function pollSoon() {
+    if (polling) setTimeout(pollSoon, 300); else poll();
+  }
+  window.addEventListener('storage', function (e) {
+    if (e.key === 'screens.poke' && e.newValue) pollSoon();
+  });
 
   // Short requests that only fetch the time. A poll does other work on the
   // server, which makes its time less exact.
