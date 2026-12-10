@@ -1,0 +1,483 @@
+<!doctype html>
+<!--
+  What plays on this PC: the Content button in the staff menu of tm:rw Screens
+  for Windows opens this page, after the staff PIN.
+
+  It sits outside /tv/ so the player's service worker leaves it alone. It
+  reads and saves the screen's own playlist with the device secret the player
+  keeps in this browser's storage, so it needs no sign-in and does nothing
+  anywhere else. /pc/menu and /pc/close aren't pages: the app catches them.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Content</title>
+<style>
+@font-face { font-family: "PP Neue Montreal"; font-weight: 400; src: url(/fonts/PPNeueMontreal-Regular.woff2) format("woff2"); }
+@font-face { font-family: "PP Neue Montreal"; font-weight: 700; src: url(/fonts/PPNeueMontreal-Bold.woff2) format("woff2"); }
+
+/* The staff menu's colours (ui/app.css in the app). */
+:root { --black: #0d0d0d; --white: #fff; --sage: #8fbcb1; --grey: #9a9a9a; --card: #1b1b1b; --line: #2c2c2c; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--black); color: var(--white); }
+body { font: 16px/1.4 "PP Neue Montreal", "Segoe UI", system-ui, sans-serif; -webkit-user-select: none; user-select: none; overflow: hidden; }
+[hidden] { display: none !important; }
+button, input { font: inherit; color: inherit; }
+
+.page { height: 100%; max-width: 1280px; margin: 0 auto; padding: 32px 40px 24px; display: flex; flex-direction: column; }
+header { display: flex; gap: 20px; align-items: center; margin-bottom: 20px; }
+.mark { display: flex; flex-direction: column; gap: 6px; }
+.mark i { width: 14px; height: 14px; border-radius: 50%; background: var(--sage); }
+h1 { font-size: 26px; margin: 0; line-height: 1.2; }
+header p { margin: 2px 0 0; color: var(--grey); }
+.notice { background: var(--card); border-left: 3px solid var(--sage); border-radius: 6px; padding: 12px 16px; margin: 0 0 16px; }
+
+button { background: var(--card); border: 1px solid var(--line); border-radius: 10px; min-height: 52px; padding: 10px 20px; cursor: pointer; text-align: left; }
+button:hover:not(:disabled) { border-color: var(--sage); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--sage); outline-offset: 2px; }
+button:disabled { opacity: .35; cursor: default; }
+button.primary { background: var(--sage); border-color: var(--sage); color: var(--black); font-weight: 700; }
+
+.list { flex: 1; min-height: 0; overflow-y: auto; scrollbar-color: #444 transparent; }
+.list:focus { outline: none; }
+.row { display: flex; align-items: center; gap: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px 10px 20px; margin: 0 8px 8px 0; min-height: 72px; }
+.row .n { color: var(--grey); width: 28px; flex: none; }
+.row .what { flex: 1; min-width: 0; }
+.row b { font-weight: 700; }
+.row b, .row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row small { color: var(--grey); font-size: 14px; }
+.row button { min-width: 52px; text-align: center; padding: 8px 14px; background: var(--black); }
+.empty { color: var(--grey); padding: 24px 0; }
+
+.pick { width: calc(100% - 8px); cursor: pointer; }
+.pick .box { width: 26px; height: 26px; flex: none; border: 2px solid #555; border-radius: 6px; color: var(--black); line-height: 22px; text-align: center; font-weight: 700; }
+.pick[aria-pressed=true] { border-color: var(--sage); }
+.pick[aria-pressed=true] .box { background: var(--sage); border-color: var(--sage); }
+.pick em { font-style: normal; color: var(--grey); flex: none; font-size: 14px; }
+
+.add { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 20px; }
+.add > div { display: flex; flex-direction: column; min-height: 0; }
+.brands button { display: flex; justify-content: space-between; gap: 12px; width: calc(100% - 8px); min-height: 46px; margin: 0 8px 6px 0; padding: 8px 14px; border-color: transparent; background: none; }
+.brands button span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brands button span:last-child { color: var(--grey); }
+.brands button[aria-pressed=true] { background: var(--card); border-color: var(--sage); }
+#search { width: calc(100% - 8px); background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; margin-bottom: 12px; -webkit-user-select: text; user-select: text; }
+
+footer { display: flex; gap: 12px; align-items: center; padding-top: 18px; }
+#status { flex: 1; text-align: right; color: var(--sage); min-width: 0; }
+#status.bad { color: #e8a598; }
+
+dialog { background: #161616; color: inherit; border: 1px solid var(--line); border-radius: 14px; padding: 28px; max-width: 520px; }
+dialog::backdrop { background: rgba(0, 0, 0, .7); }
+dialog p { margin: 0 0 12px; font-size: 18px; }
+dialog div { display: flex; gap: 12px; margin-top: 20px; }
+
+@media (max-width: 820px) {
+  .page { padding: 20px 16px 16px; }
+  .add { grid-template-columns: minmax(0, 1fr); grid-template-rows: 150px minmax(0, 1fr); }
+  footer { flex-wrap: wrap; }
+  #status { flex-basis: 100%; order: -1; text-align: left; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="mark" aria-hidden="true"><i></i><i></i></div>
+    <div><h1 id="title">Content</h1><p id="sub"></p></div>
+  </header>
+  <p class="notice" id="notice" hidden></p>
+
+  <div class="list" id="playlist" tabindex="-1"></div>
+
+  <div class="add" id="add" hidden>
+    <div><div class="list brands" id="brands"></div></div>
+    <div>
+      <input id="search" type="search" placeholder="Search" aria-label="Search" autocomplete="off" spellcheck="false">
+      <div class="list" id="results" tabindex="-1"></div>
+    </div>
+  </div>
+
+  <footer>
+    <button id="back">Back</button>
+    <button id="open-add">Add videos</button>
+    <span id="status" role="status"></span>
+    <button id="save" class="primary" disabled>Save</button>
+  </footer>
+</div>
+
+<dialog id="ask"><p id="ask-text"></p><div><button id="ask-yes" class="primary"></button><button id="ask-no">Cancel</button></div></dialog>
+
+<script>
+(function () {
+  'use strict';
+
+  var IDLE_MS = 2 * 60 * 1000;   // as in the staff menu
+  var PAGE = 60;                 // videos drawn at a time
+  var SCREEN = new URLSearchParams(location.search).get('screen') || '';
+  var SERVER = '/api/screens/' + encodeURIComponent(SCREEN) + '/playlist';
+
+  var saved = null;      // the playlist as the CMS has it
+  var draft = [];        // the playlist as it is on this page
+  var videos = null;     // everything there is to pick from
+  var brand = '';        // the brand picked, or '' for all
+  var picked = [];       // the videos ticked, in order
+  var adding = false;
+  var busy = false;
+  var drawn = PAGE;
+  var lastInput = Date.now();
+
+  function $(id) { return document.getElementById(id); }
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  function button(text, label, onclick) {
+    var b = el('button', '', text);
+    if (label) b.setAttribute('aria-label', label);
+    b.addEventListener('click', onclick);
+    return b;
+  }
+
+  function status(text, bad) {
+    $('status').textContent = text || '';
+    $('status').className = bad ? 'bad' : '';
+  }
+
+  function length(sec) {
+    var s = Math.round(Number(sec) || 0);
+    return s ? Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2) : '';
+  }
+
+  // A playlist saved from a tablet has whole addresses, one saved from the
+  // CMS has paths. Both name the same file.
+  function file(url) {
+    try { return decodeURIComponent(new URL(url, location.href).pathname); } catch (e) { return String(url); }
+  }
+
+  // ── Talking to the CMS ──
+
+  function request(url, opts) {
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, 20000);
+    opts.signal = ctl.signal;
+    opts.cache = 'no-store';
+    return fetch(url, opts).then(function (r) {
+      if (r.status === 403) throw new Error("This PC isn't linked to the CMS yet. Go back to the player, then try again.");
+      if (!r.ok) throw new Error("The CMS didn't answer properly (" + r.status + ').');
+      return r.json();
+    }, function () {
+      throw new Error("The CMS can't be reached. Check the internet.");
+    }).finally(function () { clearTimeout(timer); });
+  }
+
+  function playlist(items) {
+    var secret = null;
+    try { secret = localStorage.getItem('screens.secret.' + SCREEN); } catch (e) { /* no storage */ }
+    if (!secret) return Promise.reject(new Error("This PC isn't linked to the CMS yet. Go back to the player, then try again."));
+    var opts = { headers: { 'X-Device-Secret': secret } };
+    if (items) {
+      opts.method = 'POST';
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify({ items: items, mode: 'replace' });
+    }
+    return request(SERVER, opts);
+  }
+
+  function load() {
+    return playlist().then(function (p) {
+      saved = p;
+      draft = p.items.slice();
+      $('notice').hidden = !p.event;
+      $('notice').textContent = p.event ? p.event + ' is on. What you save here plays when it ends.' : '';
+    });
+  }
+
+  function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+  function dirty() { return !!saved && !same(draft, saved.items); }
+
+  // ── The playlist ──
+
+  function drawPlaylist() {
+    var list = $('playlist');
+    list.textContent = '';
+    if (!saved) return;
+    if (!draft.length) list.appendChild(el('p', 'empty', 'Nothing is playing.'));
+    draft.forEach(function (it, i) {
+      var name = it.title || it.id || 'Untitled';
+      var row = el('div', 'row');
+      var what = el('div', 'what');
+      what.appendChild(el('b', '', name));
+      what.appendChild(el('small', '', [it.brand, length(it.durationSec)].filter(Boolean).join(' · ')));
+      var up = button('↑', 'Move ' + name + ' up', function () { move(i, i - 1); });
+      var down = button('↓', 'Move ' + name + ' down', function () { move(i, i + 1); });
+      up.disabled = i === 0;
+      down.disabled = i === draft.length - 1;
+      row.appendChild(el('span', 'n', i + 1));
+      row.appendChild(what);
+      row.appendChild(up);
+      row.appendChild(down);
+      row.appendChild(button('Remove', 'Remove ' + name, function () {
+        draft.splice(i, 1);
+        status('');
+        draw();
+      }));
+      list.appendChild(row);
+    });
+  }
+
+  function move(from, to) {
+    draft.splice(to, 0, draft.splice(from, 1)[0]);
+    status('');
+    draw();
+    // Keep the same button under the keyboard, so it can be pressed again.
+    var row = $('playlist').children[to];
+    var b = row.querySelectorAll('button')[to < from ? 0 : 1];
+    (b.disabled ? row.querySelector('button:not(:disabled)') : b).focus();
+    row.scrollIntoView({ block: 'nearest' });
+  }
+
+  // ── Adding videos ──
+
+  function loadVideos() {
+    if (videos) return Promise.resolve();
+    return request('/api/library', {}).then(function (lib) {
+      videos = (lib.videos || []).map(function (v) {
+        return {
+          v: v,
+          file: v.mediaUrl ? file(v.mediaUrl) : '',
+          ready: !!v.mediaUrl && !v.pendingSync,
+          text: [v.title, v.productLine, v.product, v.brand, v.filename, v.sku].filter(Boolean).join(' ').toLowerCase()
+        };
+      });
+      // What can't play yet goes last.
+      videos = videos.filter(function (x) { return x.ready; }).concat(videos.filter(function (x) { return !x.ready; }));
+    });
+  }
+
+  function drawBrands() {
+    var count = {};
+    videos.forEach(function (x) { count[x.v.brand] = (count[x.v.brand] || 0) + 1; });
+    var names = Object.keys(count).sort(function (a, b) { return a.localeCompare(b, 'en', { sensitivity: 'base' }); });
+    var box = $('brands');
+    box.textContent = '';
+    [''].concat(names).forEach(function (name) {
+      var b = button('', null, function () {
+        brand = name;
+        Array.prototype.forEach.call(box.children, function (c) { c.setAttribute('aria-pressed', c === b); });
+        results();
+      });
+      b.appendChild(el('span', '', name || 'All brands'));
+      b.appendChild(el('span', '', name ? count[name] : videos.length));
+      b.setAttribute('aria-pressed', name === brand);
+      box.appendChild(b);
+    });
+  }
+
+  function results() {
+    drawn = PAGE;
+    $('results').scrollTop = 0;
+    drawResults();
+  }
+
+  function drawResults() {
+    var words = $('search').value.trim().toLowerCase().split(/ +/).filter(Boolean);
+    var found = videos.filter(function (x) {
+      return (!brand || x.v.brand === brand) && words.every(function (w) { return x.text.indexOf(w) >= 0; });
+    });
+    var playing = {};
+    draft.forEach(function (it) { playing[file(it.url)] = true; });
+    var box = $('results');
+    var top = box.scrollTop;
+    box.textContent = '';
+    if (!found.length) box.appendChild(el('p', 'empty', 'No videos found.'));
+    found.slice(0, drawn).forEach(function (x) {
+      var b = el('button', 'row pick');
+      var tick = el('span', 'box');
+      var what = el('span', 'what');
+      what.appendChild(el('b', '', x.v.title || x.v.filename || x.v.id));
+      var line = x.v.productLine || x.v.product;
+      what.appendChild(el('small', '', [brand ? '' : x.v.brand, line === x.v.title ? '' : line,
+        x.v.type === 'image' ? 'Picture' : length(x.v.durationSec)].filter(Boolean).join(' · ')));
+      b.appendChild(tick);
+      b.appendChild(what);
+      if (!x.ready || playing[x.file]) {
+        b.disabled = true;
+        b.appendChild(el('em', '', x.ready ? 'Already in the playlist' : 'Not synced yet'));
+      }
+      var mark = function () {
+        var on = picked.indexOf(x) >= 0;
+        b.setAttribute('aria-pressed', on);
+        tick.textContent = on ? '✓' : '';
+      };
+      mark();
+      b.addEventListener('click', function () {
+        var at = picked.indexOf(x);
+        if (at >= 0) picked.splice(at, 1); else picked.push(x);
+        mark();
+        drawFooter();
+      });
+      box.appendChild(b);
+    });
+    if (found.length > drawn) {
+      box.appendChild(button('Show more', null, function () { drawn += PAGE; drawResults(); }));
+    }
+    box.scrollTop = top;
+  }
+
+  // The same fields the CMS saves (setScreenPlaylist in app/components/ui.jsx).
+  function item(x) {
+    var v = x.v;
+    var id = v.id;
+    // Library ids are positions in a brand's folder, so one can have moved to
+    // another file since the playlist was saved. Players tell items apart by
+    // id, so a moved one gets an id of its own.
+    var taken = function (it) { return it.id === id && file(it.url) !== x.file; };
+    for (var n = 2; draft.some(taken) || saved.items.some(taken); n++) id = v.id + '-pc' + n;
+    return {
+      id: id,
+      type: v.type || 'video',
+      title: v.title,
+      brand: v.brand,
+      product: v.product,
+      durationSec: typeof v.durationSec === 'number' ? Math.round(v.durationSec) : v.durationSec,
+      url: v.mediaUrl,
+      sizeMb: v.sizeMb,
+      width: v.width,
+      height: v.height
+    };
+  }
+
+  function openAdd() {
+    run(function () {
+      return loadVideos().then(function () {
+        adding = true;
+        picked = [];
+        brand = '';
+        $('search').value = '';
+        drawBrands();
+        results();
+        draw();
+        $('search').focus();
+      });
+    }, videos ? '' : 'Loading the videos.');
+  }
+
+  function closeAdd(add) {
+    if (add) picked.forEach(function (x) { draft.push(item(x)); });
+    adding = false;
+    status(add ? 'Press Save to put them on the screen.' : '');
+    draw();
+    if (add) $('playlist').scrollTop = $('playlist').scrollHeight;
+    $('save').focus();
+  }
+
+  // ── Saving ──
+
+  function save() {
+    run(function () {
+      return playlist().then(function (now) {
+        var warn = [];
+        if (!same(now.items, saved.items)) warn.push('Someone changed this playlist in the CMS since you opened it. Yours will replace theirs.');
+        if (now.groupScreens > 1) warn.push('This screen is in a sync group, so this changes all ' + now.groupScreens + ' screens in it.');
+        if (!draft.length) warn.push('Nothing will play.');
+        return warn.length ? ask(warn, now.groupScreens > 1 ? 'Change ' + now.groupScreens + ' screens' : 'Save') : true;
+      }).then(function (yes) {
+        if (!yes) { status(''); return; }
+        return playlist(draft).then(function () {
+          // The player behind this window hears this and asks for its playlist.
+          try { localStorage.setItem('screens.poke', String(Date.now())); } catch (e) { /* it asks within a minute anyway */ }
+          return load();
+        }).then(function () {
+          status(saved.event ? 'Saved.' : 'Saved. The screen changes in a few seconds.');
+        });
+      });
+    }, 'Saving.');
+  }
+
+  // One thing at a time, with its error shown.
+  function run(work, text) {
+    if (busy) return;
+    busy = true;
+    status(text);
+    drawFooter();
+    work().then(function () { if ($('status').textContent === text) status(''); }, function (e) { status(e.message, true); })
+      .finally(function () { busy = false; draw(); });
+  }
+
+  function ask(lines, yes) {
+    return new Promise(function (done) {
+      var d = $('ask');
+      $('ask-text').textContent = '';
+      $('ask-text').append.apply($('ask-text'), [].concat.apply([], lines.map(function (l, i) {
+        return i ? [el('br'), el('br'), l] : [l];
+      })));
+      $('ask-yes').textContent = yes;
+      $('ask-yes').onclick = function () { d.close('yes'); };
+      $('ask-no').onclick = function () { d.close(''); };
+      d.returnValue = '';
+      d.onclose = function () { done(d.returnValue === 'yes'); };
+      d.showModal();
+      $('ask-no').focus();
+    });
+  }
+
+  function back() {
+    if (adding) { closeAdd(false); return; }
+    if (busy) return;
+    if (!dirty()) { location.href = '/pc/menu'; return; }
+    ask(["You haven't saved your changes."], 'Leave').then(function (yes) {
+      if (yes) location.href = '/pc/menu';
+    });
+  }
+
+  // ── Drawing ──
+
+  function drawFooter() {
+    $('open-add').hidden = adding;
+    $('open-add').disabled = busy || !saved;
+    $('save').textContent = !adding ? 'Save' : picked.length ? 'Add ' + picked.length : 'Add';
+    $('save').disabled = busy || (adding ? !picked.length : !dirty());
+  }
+
+  function draw() {
+    $('title').textContent = adding ? 'Add videos' : 'Content';
+    $('sub').textContent = adding || !saved ? '' :
+      draft.length === 1 ? '1 video on this screen' : draft.length + ' videos on this screen';
+    $('playlist').hidden = adding;
+    $('add').hidden = !adding;
+    drawFooter();
+    if (!adding) drawPlaylist();
+  }
+
+  $('back').addEventListener('click', back);
+  $('open-add').addEventListener('click', openAdd);
+  $('save').addEventListener('click', function () { if (adding) closeAdd(true); else save(); });
+  $('search').addEventListener('input', results);
+
+  document.addEventListener('keydown', function (e) {
+    lastInput = Date.now();
+    if (e.key === 'Escape' && !$('ask').open) { e.preventDefault(); back(); }
+  });
+  ['mousedown', 'mousemove', 'wheel', 'touchstart'].forEach(function (type) {
+    document.addEventListener(type, function () { lastInput = Date.now(); }, { passive: true });
+  });
+  document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  // Nobody's here: back to the player. Anything unsaved is dropped.
+  setInterval(function () {
+    if (Date.now() - lastInput > IDLE_MS) location.href = '/pc/close';
+  }, 1000);
+
+  document.title = 'Content ready';   // tells the app the page came up
+  draw();
+  run(load, 'Loading.');
+})();
+</script>
+</body>
+</html>

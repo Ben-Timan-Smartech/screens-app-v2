@@ -349,4 +349,24 @@ const PcConsoleModal = ({ deviceId, screenName, onClose }) => {
   );
 };
 
-Object.assign(window, { PcConsoleCard, PcConsoleModal });
+// A PC turned down the last Reboot, Restart player or Update, and why
+// ("it only started 45 seconds ago"). Gone 10 minutes after.
+const PC_REFUSED = {
+  reboot: "The PC didn't reboot",
+  restartPlayer: "The PC didn't restart the app",
+  update: "The PC didn't look for an update",
+};
+const PcRefusedBanner = ({ screen }) => {
+  const no = screen?.windows?.refused;
+  if (!no || !PC_REFUSED[no.command]) return null;
+  const ago = no.agoSec + (screen.secondsSinceHeartbeat || 0);
+  if (ago > 600) return null;
+  const when = ago < 60 ? 'Just now' : `${Math.round(ago / 60)} min ago`;
+  return (
+    <div role="status" style={{ padding: '9px 12px', borderRadius: 6, background: '#FEF3C7', fontSize: 11.5, color: '#92400E', lineHeight: 1.5, marginBottom: 10 }}>
+      <strong>{PC_REFUSED[no.command]}:</strong> {no.why} <span style={{ opacity: 0.7, whiteSpace: 'nowrap' }}>· {when}</span>
+    </div>
+  );
+};
+
+Object.assign(window, { PcConsoleCard, PcConsoleModal, PcRefusedBanner });

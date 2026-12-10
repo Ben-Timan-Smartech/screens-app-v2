@@ -25,7 +25,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'web-1.3.2';
+  var VERSION = 'web-1.3.4';
   var FLAVOR = 'web';
 
   // ── On a Windows PC ─────────────────────────────────────────────────
@@ -43,8 +43,23 @@
       app: String(PC.app || ''),
       edition: String(PC.edition || ''),
       gpu: String(PC.gpu || ''),
-      uptimeSec: booted ? Math.max(0, Math.round((Date.now() - booted) / 1000)) : null
+      uptimeSec: booted ? Math.max(0, Math.round((Date.now() - booted) / 1000)) : null,
+      refused: pcRefusal()
     };
+  }
+
+  // Why the app last turned down a CMS button. Kept in storage, because the
+  // page reloads straight after, and sent to the CMS for 10 minutes.
+  function pcRefused(cmd, why) {
+    store('screens.pcRefused', JSON.stringify({ command: cmd, why: String(why).slice(0, 200), at: Date.now() }));
+  }
+
+  function pcRefusal() {
+    try {
+      var r = JSON.parse(store('screens.pcRefused') || 'null');
+      var ago = r ? Math.round((Date.now() - r.at) / 1000) : -1;
+      return ago >= 0 && ago <= 600 ? { command: r.command, why: r.why, agoSec: ago } : undefined;
+    } catch (e) { return undefined; }
   }
 
   // 'reboot' | 'restartApp' | 'checkUpdate'. Rejects off a PC.
@@ -369,9 +384,11 @@
           var action = cmd === 'reboot' ? 'reboot' : cmd === 'restartPlayer' ? 'restartApp' : 'checkUpdate';
           askPc(action).then(function (r) {
             log('PC: ' + r);
+            store('screens.pcRefused', null);
             if (cmd === 'update') setTimeout(function () { location.reload(); }, 300);
           }, function (e) {
             log('PC did not ' + action + ': ' + (e && e.message || e));
+            pcRefused(cmd, e && e.message || e);
             setTimeout(function () { location.reload(); }, 300);
           });
           break;
@@ -431,6 +448,15 @@
         pollTimer = setTimeout(poll, state.online ? state.pollMs : 15000);
       });
   }
+
+  // A PC's staff menu saved a new playlist (app/pc/content.html, in another
+  // window of the app): get it now. A poll already under way may have missed it.
+  function pollSoon() {
+    if (polling) setTimeout(pollSoon, 300); else poll();
+  }
+  window.addEventListener('storage', function (e) {
+    if (e.key === 'screens.poke' && e.newValue) pollSoon();
+  });
 
   // Short requests that only fetch the time. A poll does other work on the
   // server, which makes its time less exact.
