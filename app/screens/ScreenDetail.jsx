@@ -12,8 +12,37 @@
 //
 // `onRemove` / `onReorder` are nulled out when the screen is offline so the
 // affordances visibly disable rather than failing silently.
+
+// Whether a video is cached on the screen. `cache` is from videoCache().
+const CACHE_PILL = {
+  cached:  { tone: 'ok',   label: 'Cached',      icon: 'check' },
+  loading: { tone: 'info', label: 'Downloading', icon: 'download' },
+  missing: { tone: 'err',  label: 'Not cached',  icon: 'warning' },
+};
+// The short reason on the row, for a video that isn't cached.
+const CACHE_WHY = {
+  offline: () => "downloads when it's back online",
+  space:   (noun) => `no space left on this ${noun}`,
+  heavy:   (noun) => `too heavy for this ${noun}`,
+  event:   () => 'downloads after the event',
+  test:    () => 'downloads after the test',
+  trying:  () => 'still trying to download',
+};
+const CachePill = ({ cache, noun, isWeb }) => {
+  const p = CACHE_PILL[cache.state];
+  const PillIcon = Icon[p.icon];
+  const title = cache.state === 'cached' ? `Stored on this ${noun}, so it plays without internet.`
+    : isWeb ? `Not stored on this ${noun} yet, so it plays over the internet.`
+    : `Not stored on this ${noun} yet, so it can't play.`;
+  return (
+    <span title={title} style={{ flexShrink: 0 }}>
+      <Chip tone={p.tone}><PillIcon size={11} /> {p.label}</Chip>
+    </span>
+  );
+};
+
 const PlaylistItem = ({
-  v, i, isCurrent, onRemove, onPreview,
+  v, i, isCurrent, cache, noun, isWeb, onRemove, onPreview,
   draggable, isDragging, isDropTargetAbove, onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd,
 }) => {
   const [menuOpen, setMenuOpen] = React.useState(false);
@@ -45,21 +74,23 @@ const PlaylistItem = ({
       <span className="tnum" style={{ fontSize: 11, color: 'var(--ink-4)', width: 18, textAlign: 'right' }}>{i + 1}</span>
       <div
         onClick={(e) => { e.stopPropagation(); onPreview && onPreview(); }}
-        style={{ width: 56, height: 32, borderRadius: 4, overflow: 'hidden', flexShrink: 0, cursor: onPreview ? 'pointer' : 'default' }}>
+        style={{ width: 56, height: 32, borderRadius: 4, overflow: 'hidden', flexShrink: 0, cursor: onPreview ? 'pointer' : 'default', opacity: cache?.state === 'missing' ? 0.45 : 1 }}>
         <Thumbnail title={v.title} brand={v.brand} size="sm" aspect="16/9" />
       </div>
       <div
         onClick={(e) => { e.stopPropagation(); onPreview && onPreview(); }}
         style={{ flex: 1, minWidth: 0, cursor: onPreview ? 'pointer' : 'default' }}>
         <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink-1)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{v.title}</div>
-        <div style={{ fontSize: 11, color: 'var(--ink-4)', display: 'flex', gap: 6 }}>
+        <div style={{ fontSize: 11, color: 'var(--ink-4)', display: 'flex', flexWrap: 'wrap', columnGap: 6 }}>
           {v.brand && <span>{v.brand}</span>}
           {v.brand && <span>·</span>}
           <span className="tnum">{v.durationSec ? `${v.durationSec}s` : (v.duration || '—')}</span>
           {noFile && <><span>·</span><span style={{ color: 'var(--warn)' }} title="This video hasn't synced from tm:rw yet, so the screen skips it. Remove it, or it plays once the file is in the brand's Drive folder and re-added.">No video file yet: skipped</span></>}
           {isCurrent && !noFile && <><span>·</span><span style={{ color: 'var(--ok)' }}>Now playing</span></>}
+          {CACHE_WHY[cache?.why] && <><span>·</span><span style={{ color: 'var(--err)' }}>{CACHE_WHY[cache.why](noun)}</span></>}
         </div>
       </div>
+      {cache && <CachePill cache={cache} noun={noun} isWeb={isWeb} />}
       <Button variant="ghost" size="sm" icon={<Icon.more size={14} />} onClick={() => setMenuOpen((m) => !m)} />
       {menuOpen && (
         <>
@@ -1231,6 +1262,10 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
        || playlist[0])
     : null;
   const totalDurationSec = playlist.reduce((a, v) => a + (v.durationSec || 15), 0);
+  // Which of them are cached on the screen. The Android app skips the rest.
+  const cacheSum = playlistCache(lastKnown);
+  const firstPlaying = playlist.findIndex((v) => typeof v.url === 'string' && v.url.trim()
+    && (isWeb || (videoCache(lastKnown, v)?.state || 'cached') === 'cached'));
   // v0.2.x: which playlist items are too heavy for the older screens. Prefer the
   // library record (carries the scanned dims + heavy flag) and fall back to the
   // pushed item itself. isHeavy is a global from data.jsx.
@@ -1814,7 +1849,16 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
               {hasHistory && <SyncPlaylistBanner screen={lastKnown} screens={live.screens || []} />}
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
                 <div style={{ flex: 1, minWidth: 140 }}>
-                  <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--ink-1)' }}>Playlist</div>
+                  <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: 14, fontWeight: 500, color: 'var(--ink-1)' }}>
+                    Playlist
+                    {cacheSum && (
+                      <Chip tone={cacheSum.missing ? 'err' : cacheSum.loading ? 'info' : 'ok'}>
+                        {cacheSum.cached === cacheSum.total
+                          ? <><Icon.check size={11} /> {cacheSum.total === 1 ? 'Cached' : 'All cached'}</>
+                          : `${cacheSum.cached} of ${cacheSum.total} cached`}
+                      </Chip>
+                    )}
+                  </div>
                   <div style={{ fontSize: 11, color: 'var(--ink-4)', marginTop: 1 }}>
                     {playlist.length} video{playlist.length === 1 ? '' : 's'}
                     {totalDurationSec > 0 && ` · ${totalDurationSec}s loop`}
@@ -1928,7 +1972,31 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                   This playlist is kept and comes back when you switch the screen to Playlist in the Content card.
                 </div>
               )}
-              {heavyInPlaylist.length > 0 && (
+              {/* Videos that should be playing here and aren't, because the
+                  screen hasn't managed to store them. */}
+              {isLive && !isWeb && lastKnown?.contentMode !== 'web' && !runningEvent && testRemainingSec <= 0 && cacheSum?.missing > 0 && (
+                <div style={{
+                  padding: '10px 12px', marginBottom: 8, borderRadius: 8,
+                  background: 'var(--err-bg)', display: 'flex',
+                  alignItems: 'flex-start', gap: 8, fontSize: 11.5,
+                  color: 'var(--err)', lineHeight: 1.45,
+                }}>
+                  <span style={{ marginTop: 1, flexShrink: 0 }}><Icon.warning size={13} /></span>
+                  <span>
+                    <span style={{ fontWeight: 600 }}>
+                      {cacheSum.missing === cacheSum.total
+                        ? (cacheSum.total === 1 ? "This video isn't" : 'None of these videos are')
+                        : `${cacheSum.missing} video${cacheSum.missing === 1 ? " isn't" : "s aren't"}`} cached on this {noun}, so {cacheSum.missing === 1 ? "it isn't" : "they aren't"} playing.
+                    </span>{' '}
+                    {cacheSum.why === 'space'
+                      ? `It has ${formatBytes(lastKnown.freeStorageBytes)} free and needs more than ${formatBytes(CACHE_MIN_FREE_BYTES)} before it downloads anything. Free up space on the ${noun}.`
+                      : cacheSum.why === 'heavy'
+                        ? `${cacheSum.missing === 1 ? "It's" : "They're"} too heavy for this ${noun}. Re-encode to 1080p in the content library.`
+                        : `The ${noun} keeps trying to download ${cacheSum.missing === 1 ? 'it' : 'them'}. If this doesn't clear, check its Wi-Fi.`}
+                  </span>
+                </div>
+              )}
+              {heavyInPlaylist.length > 0 && cacheSum?.why !== 'heavy' && (
                 <div style={{
                   padding: '10px 12px', marginBottom: 8, borderRadius: 8,
                   background: 'var(--warn-bg)', display: 'flex',
@@ -1953,7 +2021,8 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                   {playlist.map((v, i) => (
                     <PlaylistItem
                       key={v.id || i} v={v} i={i} isCurrent={isLive && testRemainingSec <= 0 && !runningEvent
-                        && i === playlist.findIndex((x) => typeof x.url === 'string' && x.url.trim())}
+                        && i === firstPlaying}
+                      cache={videoCache(lastKnown, v)} noun={noun} isWeb={isWeb}
                       onPreview={() => openPreview(v)}
                       draggable={canEdit}
                       isDragging={dragIndex === i}

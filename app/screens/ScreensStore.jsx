@@ -15,6 +15,21 @@ const AutoUpdateFlag = ({ s }) => {
   );
 };
 
+// Flag a screen that hasn't got its whole playlist cached (stored) yet.
+// Nothing to see on one showing a web page instead.
+const CacheFlag = ({ s, style }) => {
+  const c = s.contentMode === 'web' ? null : playlistCache(s.raw);
+  if (!c || c.cached === c.total) return null;
+  const left = c.total - c.cached;
+  return (
+    <span title={c.missing ? 'Open the screen to see which videos, and why.' : 'New videos are on their way to this screen.'} style={{ flexShrink: 0, ...style }}>
+      {c.missing
+        ? <Chip tone="err">{left === c.total ? 'Not cached' : `${left} of ${c.total} not cached`}</Chip>
+        : <Chip tone="info">Downloading</Chip>}
+    </span>
+  );
+};
+
 // A PC running tm:rw Screens for Windows shows its Windows app's version
 // (the web player inside it updates with the CMS).
 // Web players name their version "web-1.3.2", so no "v" in front.
@@ -74,6 +89,7 @@ const ScreenCard = ({ s, selected, onToggle, onOpen }) => {
         <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-1)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.name}</span>
         <AutoUpdateFlag s={s} />
       </div>
+      <CacheFlag s={s} style={{ display: 'block', marginBottom: 4 }} />
       <div style={{ fontSize: 11, color: 'var(--ink-4)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
         {s.playing ? `Playing · ${s.playing}` : statusLabel}
         {s.status !== 'online' && s.status !== 'updating' && ` · ${s.lastSeen}`}
@@ -135,6 +151,7 @@ const ScreenRow = ({ s, selected, onToggle, onOpen }) => {
           <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-1)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
             {s.name}
           </span>
+          <CacheFlag s={s} />
           <AutoUpdateFlag s={s} />
         </div>
         <div style={{ fontSize: 11, color: 'var(--ink-4)', marginTop: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
