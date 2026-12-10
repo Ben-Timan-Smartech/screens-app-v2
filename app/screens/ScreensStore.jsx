@@ -63,7 +63,7 @@ const ScreenCard = ({ s, selected, onToggle, onOpen }) => {
           <Thumbnail title={s.playing} brand={s.brand} aspect="16/9" size="sm" />
         ) : (
           <div className="placeholder-tile" style={{ aspectRatio: '16/9', borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <span style={{ fontSize: 11, color: 'var(--ink-4)' }}>No content</span>
+            <span style={{ fontSize: 11, color: 'var(--ink-4)' }}>{s.notPlaying || 'No content'}</span>
           </div>
         )}
         {s.status === 'updating' && (
@@ -91,7 +91,7 @@ const ScreenCard = ({ s, selected, onToggle, onOpen }) => {
       </div>
       <CacheFlag s={s} style={{ display: 'block', marginBottom: 4 }} />
       <div style={{ fontSize: 11, color: 'var(--ink-4)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-        {s.playing ? `Playing · ${s.playing}` : statusLabel}
+        {s.playing ? `Playing · ${s.playing}` : (s.notPlaying || statusLabel)}
         {s.status !== 'online' && s.status !== 'updating' && ` · ${s.lastSeen}`}
       </div>
       {/* What it is, then its concept (v0.1.81: no longer in the name). */}
@@ -155,7 +155,7 @@ const ScreenRow = ({ s, selected, onToggle, onOpen }) => {
           <AutoUpdateFlag s={s} />
         </div>
         <div style={{ fontSize: 11, color: 'var(--ink-4)', marginTop: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {s.playing ? `Playing · ${s.playing}` : statusLabel}
+          {s.playing ? `Playing · ${s.playing}` : (s.notPlaying || statusLabel)}
           {s.status !== 'online' && s.status !== 'updating' && s.lastSeen ? ` · ${s.lastSeen}` : ''}
         </div>
         <DeviceTypeTag id={s.deviceType} className="scr-mobile-only" style={{ marginTop: 3 }} />
@@ -316,7 +316,7 @@ const ScreensStoreView = ({ storeId }) => {
     return sortedScreens.filter(s =>
       (conceptFilter === 'all' || s.concept === conceptFilter)
       && (typeFilter === 'all' || s.deviceType === typeFilter)
-      && (!q || [s.name, s.concept, s.playing, deviceTypeOf(s.deviceType).label]
+      && (!q || [s.name, s.concept, s.playing, s.raw?.currentItems?.[0]?.title, deviceTypeOf(s.deviceType).label]
         .some(f => (f || '').toLowerCase().includes(q))));
   }, [sortedScreens, conceptFilter, typeFilter, query]);
   // v0.1.57: read viewport so the in-store grid + stats strip
