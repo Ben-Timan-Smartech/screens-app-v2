@@ -154,6 +154,51 @@ const liveScreenToRow = (ls) => {
   };
 };
 
+// ── Is a playlist video cached (stored) on the screen? ───────────────────
+// Every screen lists the ids of the videos it has stored (`cachedVideoIds`).
+// The Android app only plays stored videos; the web player streams one until
+// it's stored.
+
+// The Android app stops downloading once less than this is free
+// (MIN_FREE_BYTES in VideoCache.kt).
+const CACHE_MIN_FREE_BYTES = 300 * 1024 * 1024;
+
+// One video on one screen: { state, why }, or null when there's nothing to
+// say (the screen hasn't reported yet, or the video has no file).
+//   state: 'cached' | 'loading' (on its way) | 'missing'
+//   why:   for 'missing': 'offline' | 'space' | 'heavy' | 'event' | 'test' | 'trying'
+const videoCache = (ls, v) => {
+  if (!ls || !Array.isArray(ls.cachedVideoIds)) return null;
+  if (!(typeof v?.url === 'string' && v.url.trim())) return null;
+  if (ls.cachedVideoIds.includes(v.id)) return { state: 'cached' };
+  if (!(ls.live ?? ls.online)) return { state: 'missing', why: 'offline' };
+  const web = ls.appFlavor === 'web';
+  if (!web) {
+    if (ls.freeStorageBytes != null && ls.freeStorageBytes <= CACHE_MIN_FREE_BYTES) return { state: 'missing', why: 'space' };
+    // Same sum as the app's own check before it downloads.
+    if (v.type !== 'image' && v.sizeMb && v.durationSec > 0 && ls.safeBitrateMbps
+        && (v.sizeMb * 8) / v.durationSec > ls.safeBitrateMbps) return { state: 'missing', why: 'heavy' };
+  }
+  if (ls.event) return { state: 'missing', why: 'event' };
+  if (ls.previewRemainingSec > 0) return { state: 'missing', why: 'test' };
+  // It hasn't caught up with the newest playlist, so it's still fetching it.
+  if (web || (ls.deviceRevision != null && ls.deviceRevision < (ls.currentRevision || 0))) return { state: 'loading' };
+  return { state: 'missing', why: 'trying' };
+};
+
+// The whole playlist: how many videos are cached, on their way and missing.
+// Null when there's nothing to say.
+const playlistCache = (ls) => {
+  const states = (ls?.currentItems || []).map((v) => videoCache(ls, v)).filter(Boolean);
+  if (!states.length) return null;
+  const count = (state) => states.filter((c) => c.state === state).length;
+  return {
+    total: states.length, cached: count('cached'), loading: count('loading'), missing: count('missing'),
+    // Why they're missing, when it's the same for all of them.
+    why: [...new Set(states.map((c) => c.why).filter(Boolean))].join() || null,
+  };
+};
+
 // Schedules cleared until the user creates one. The Schedules screen still
 // works — it just renders the empty state.
 const MOCK_SCHEDULES = [];
@@ -288,4 +333,4 @@ const heavyBadge = (v) => {
   return null;
 };
 
-Object.assign(window, { MOCK_BRANDS, MOCK_STORES, MOCK_VIDEOS, MOCK_ACTIVITY, MOCK_SCREENS_STORE, MOCK_SCHEDULES, MOCK_USERS, ROLE_LABEL, LOCATION_TAXONOMY, DEVICE_TYPES, deviceTypeOf, countDeviceTypes, deviceTypeSummary, liveScreenToRow, allStores, isOfficeStore, heavyReasons, isHeavy, heavyBadge });
+Object.assign(window, { MOCK_BRANDS, MOCK_STORES, MOCK_VIDEOS, MOCK_ACTIVITY, MOCK_SCREENS_STORE, MOCK_SCHEDULES, MOCK_USERS, ROLE_LABEL, LOCATION_TAXONOMY, DEVICE_TYPES, deviceTypeOf, countDeviceTypes, deviceTypeSummary, videoCache, playlistCache, CACHE_MIN_FREE_BYTES, liveScreenToRow, allStores, isOfficeStore, heavyReasons, isHeavy, heavyBadge });
