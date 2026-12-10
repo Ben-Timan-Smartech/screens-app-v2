@@ -25,7 +25,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'web-1.3.2';
+  var VERSION = 'web-1.3.3';
   var FLAVOR = 'web';
 
   // ── On a Windows PC ─────────────────────────────────────────────────
@@ -43,8 +43,23 @@
       app: String(PC.app || ''),
       edition: String(PC.edition || ''),
       gpu: String(PC.gpu || ''),
-      uptimeSec: booted ? Math.max(0, Math.round((Date.now() - booted) / 1000)) : null
+      uptimeSec: booted ? Math.max(0, Math.round((Date.now() - booted) / 1000)) : null,
+      refused: pcRefusal()
     };
+  }
+
+  // Why the app last turned down a CMS button. Kept in storage, because the
+  // page reloads straight after, and sent to the CMS for 10 minutes.
+  function pcRefused(cmd, why) {
+    store('screens.pcRefused', JSON.stringify({ command: cmd, why: String(why).slice(0, 200), at: Date.now() }));
+  }
+
+  function pcRefusal() {
+    try {
+      var r = JSON.parse(store('screens.pcRefused') || 'null');
+      var ago = r ? Math.round((Date.now() - r.at) / 1000) : -1;
+      return ago >= 0 && ago <= 600 ? { command: r.command, why: r.why, agoSec: ago } : undefined;
+    } catch (e) { return undefined; }
   }
 
   // 'reboot' | 'restartApp' | 'checkUpdate'. Rejects off a PC.
@@ -369,9 +384,11 @@
           var action = cmd === 'reboot' ? 'reboot' : cmd === 'restartPlayer' ? 'restartApp' : 'checkUpdate';
           askPc(action).then(function (r) {
             log('PC: ' + r);
+            store('screens.pcRefused', null);
             if (cmd === 'update') setTimeout(function () { location.reload(); }, 300);
           }, function (e) {
             log('PC did not ' + action + ': ' + (e && e.message || e));
+            pcRefused(cmd, e && e.message || e);
             setTimeout(function () { location.reload(); }, 300);
           });
           break;

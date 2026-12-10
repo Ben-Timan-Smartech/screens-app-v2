@@ -395,23 +395,33 @@ def _win_manifest(info: dict, base_url: str) -> dict:
 
 def _clean_windows_report(val) -> dict | None:
     """What a PC running tm:rw Screens for Windows says about itself in its
-    heartbeat: app version, Windows edition, graphics card, uptime. Short
-    strings and a number only, so nothing else lands on the screen record."""
+    heartbeat: app version, Windows edition, graphics card, uptime, and why it
+    last turned down a CMS button. Short strings and numbers only, so nothing
+    else lands on the screen record."""
     if not isinstance(val, dict):
         return None
 
-    def text(key: str, most: int) -> str | None:
-        v = val.get(key)
+    def text(key: str, most: int, src: dict = val) -> str | None:
+        v = src.get(key)
         if isinstance(v, bool) or not isinstance(v, (str, int, float)):
             return None
         v = re.sub(r"\s+", " ", str(v)).strip()
         return v[:most] or None
 
-    up = val.get("uptimeSec")
-    uptime = (int(up) if isinstance(up, (int, float)) and not isinstance(up, bool)
-              and 0 <= up < 10 ** 9 else None)
+    def secs(key: str, src: dict = val) -> int | None:
+        v = src.get(key)
+        return (int(v) if isinstance(v, (int, float)) and not isinstance(v, bool)
+                and 0 <= v < 10 ** 9 else None)
+
     out = {"app": text("app", 32), "edition": text("edition", 80),
-           "gpu": text("gpu", 200), "uptimeSec": uptime}
+           "gpu": text("gpu", 200), "uptimeSec": secs("uptimeSec")}
+    # "The PC didn't reboot: it only started 45 seconds ago."
+    no = val.get("refused")
+    if isinstance(no, dict) and no.get("command") in ("reboot", "restartPlayer", "update"):
+        why, ago = text("why", 200, no), secs("agoSec", no)
+        if why and ago is not None:
+            why = re.sub(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "<url>", why)
+            out["refused"] = {"command": no["command"], "why": why, "agoSec": ago}
     return out if out["app"] else None
 
 

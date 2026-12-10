@@ -1307,7 +1307,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       ? `Unregister ${liveScreen?.name || 'this screen'}?\n\nThis removes it from the CMS immediately. ` +
         `If the tablet is still online it'll fall back to onboarding on its next poll.`
       : isLive
-      ? `${label} the live tablet?`
+      ? (lastKnown?.windows ? `${label} this PC?` : `${label} the live tablet?`)
       : `${label}? Screen is offline — command will run when it reconnects.`;
     if (!confirm(note)) return;
     setBusy(command);
@@ -1321,7 +1321,9 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       }
       showToast(
         isLive
-          ? `${label} queued — tablet picks it up within 3 s`
+          ? (lastKnown?.windows
+              ? `${label} sent. The PC picks it up within a minute.`
+              : `${label} queued — tablet picks it up within 3 s`)
           : `${label} queued for next reconnect`,
         'ok',
       );
@@ -1725,6 +1727,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
         }}>
           {/* Main column */}
           <div style={{ minWidth: 0 }}>
+            {lastKnown && <PcRefusedBanner screen={lastKnown} />}
             {/* Now playing preview */}
             <div style={{ marginBottom: 22 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>

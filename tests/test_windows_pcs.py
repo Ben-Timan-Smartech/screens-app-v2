@@ -72,6 +72,22 @@ class WindowsReport(unittest.TestCase):
         self.assertEqual(r, {"app": "0.1.0", "edition": "Windows 11 Pro 24H2",
                              "gpu": "x" * 200, "uptimeSec": 3600})
 
+    def test_keeps_why_a_button_was_refused(self):
+        def refused(no):
+            return serve._clean_windows_report({"app": "0.1.3", "refused": no}).get("refused")
+        self.assertEqual(
+            refused({"command": "reboot", "why": " it only started\n45 seconds ago. ",
+                     "agoSec": 3.7, "extra": 1}),
+            {"command": "reboot", "why": "it only started 45 seconds ago.", "agoSec": 3})
+        self.assertEqual(
+            refused({"command": "update", "why": "no answer from https://x.example/a?key=1", "agoSec": 0})["why"],
+            "no answer from <url>")
+        for junk in (None, "no", {}, {"command": "format", "why": "x", "agoSec": 1},
+                     {"command": "reboot", "why": "", "agoSec": 1},
+                     {"command": "reboot", "why": {"a": 1}, "agoSec": 1},
+                     {"command": "reboot", "why": "x", "agoSec": -1}, {"command": "reboot", "why": "x"}):
+            self.assertIsNone(refused(junk), junk)
+
     def test_rejects_junk(self):
         self.assertIsNone(serve._clean_windows_report("pc"))
         self.assertIsNone(serve._clean_windows_report({"edition": "Windows"}))
