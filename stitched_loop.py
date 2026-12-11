@@ -21,7 +21,8 @@ within TOLERANCE of every share, else the closest it can get. The plan says
 what each brand really gets.
 
 Each video is encoded once and the pieces are joined without re-encoding, so
-changing the shares or the order takes seconds.
+changing the shares or the order takes seconds (past three minutes, a new length
+means a lower rate, so the videos are encoded again).
 
 plan() is plain arithmetic with no files involved, so the CMS can show the
 result before anything is built. Stdlib only, plus ffmpeg and ffprobe.
@@ -40,20 +41,28 @@ from pathlib import Path
 import video_recipe as vr
 
 FPS = 30
-MAX_SECONDS = 180            # longest loop
+MAX_SECONDS = 240            # longest loop
 TOLERANCE = 0.01             # close enough to a share: 1 percentage point
 # The TVs read the whole file into memory and refuse anything bigger
-# (MS_MAX_BYTES in app/tv/player.js). MAX_KBPS keeps the longest loop under it.
+# (MS_MAX_BYTES in app/tv/player.js). max_kbps() keeps every loop under it.
 MAX_BYTES = 80 * 1024 * 1024
 MAX_KBPS = 3500
 TIMESCALE = 15360
-# The same for every video, so the pieces join into one unbroken stream.
-ENCODE = ["-c:v", "libx264", "-preset", "slow", "-crf", "20", "-profile:v", "high", "-level:v", "4.1",
-          "-pix_fmt", "yuv420p", "-maxrate", f"{MAX_KBPS}k", "-bufsize", f"{MAX_KBPS * 2}k",
-          "-g", str(FPS * 2), "-bf", "2", "-colorspace", "bt709", "-color_primaries", "bt709",
-          "-color_trc", "bt709", "-color_range", "tv", "-video_track_timescale", str(TIMESCALE),
-          "-an", "-sn", "-dn", "-map_metadata", "-1", "-movflags", "+faststart"]
 HDR = ("smpte2084", "arib-std-b67")
+
+
+def max_kbps(loop_seconds: int) -> int:
+    """The highest rate a loop this long can use: past three minutes it has to come down."""
+    return min(MAX_KBPS, int(MAX_BYTES * 8 / 1000 / loop_seconds * 0.95))
+
+
+def encode_args(kbps: int) -> list[str]:
+    """The same for every video in a loop, so the pieces join into one unbroken stream."""
+    return ["-c:v", "libx264", "-preset", "slow", "-crf", "20", "-profile:v", "high", "-level:v", "4.1",
+            "-pix_fmt", "yuv420p", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k",
+            "-g", str(FPS * 2), "-bf", "2", "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-color_range", "tv", "-video_track_timescale", str(TIMESCALE),
+            "-an", "-sn", "-dn", "-map_metadata", "-1", "-movflags", "+faststart"]
 
 
 class LoopError(ValueError):
@@ -191,10 +200,10 @@ def look_at(path: Path, orientation: str) -> dict:
             "warning": f"{path.name} isn't {orientation}, so it will have black bars" if turned else ""}
 
 
-def _clip(src: Path, seconds: int, frame: tuple[int, int], recipe: dict, cache: Path) -> Path:
+def _clip(src: Path, seconds: int, frame: tuple[int, int], recipe: dict, encode: list[str], cache: Path) -> Path:
     """`src` as a piece of a loop: the right frame, exactly `seconds` long."""
     st = src.stat()
-    key = json.dumps([str(src.resolve()), st.st_size, st.st_mtime_ns, seconds, frame, ENCODE, recipe["ffmpegArgs"]])
+    key = json.dumps([str(src.resolve()), st.st_size, st.st_mtime_ns, seconds, frame, encode, recipe["ffmpegArgs"]])
     out = cache / (hashlib.sha256(key.encode()).hexdigest()[:24] + ".mp4")
     if out.exists():
         return out
@@ -202,7 +211,7 @@ def _clip(src: Path, seconds: int, frame: tuple[int, int], recipe: dict, cache: 
     vf = args[args.index("-vf") + 1].replace("{W}", str(frame[0])).replace("{H}", str(frame[1]))
     part = out.with_suffix(".part.mp4")
     _run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", "0:v:0",
-          "-vf", f"{vf},fps={FPS},tpad=stop_mode=clone:stop_duration=2", "-frames:v", seconds * FPS, *ENCODE, part])
+          "-vf", f"{vf},fps={FPS},tpad=stop_mode=clone:stop_duration=2", "-frames:v", seconds * FPS, *encode, part])
     part.replace(out)
     return out
 
@@ -236,7 +245,8 @@ def build(brands: list[dict], out: Path, orientation: str = "portrait", cache: P
     frame = tuple(recipe["frames"][orientation])
     cache = cache or Path(tempfile.gettempdir()) / "stitched-loop"
     cache.mkdir(parents=True, exist_ok=True)
-    pieces = [_clip(Path(s["video"]), s["seconds"], frame, recipe, cache) for s in made["slots"]]
+    encode = encode_args(max_kbps(made["seconds"]))
+    pieces = [_clip(Path(s["video"]), s["seconds"], frame, recipe, encode, cache) for s in made["slots"]]
     part = out.with_suffix(".part.mp4")
     with tempfile.TemporaryDirectory() as tmp:
         listing = Path(tmp) / "pieces.txt"

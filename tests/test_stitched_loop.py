@@ -67,8 +67,8 @@ class Plan(unittest.TestCase):
         self.assertEqual(at, made["seconds"])
 
     def test_too_long(self):
-        with self.assertRaisesRegex(sl.LoopError, "200 s"):
-            sl.plan([brand("T", 100), brand("P", 100)])
+        with self.assertRaisesRegex(sl.LoopError, "260 s"):
+            sl.plan([brand("T", 130), brand("P", 130)])
 
     def test_bad_requests(self):
         for brands in ([], [brand("T")], [brand("T", 10, share=0), brand("P", 10, share=5)],
@@ -81,7 +81,9 @@ class Plan(unittest.TestCase):
                          [60, 15, 15, 16, 30, 1])
 
     def test_the_longest_loop_fits_the_tvs(self):
-        self.assertLess(sl.MAX_SECONDS * sl.MAX_KBPS * 1000 / 8, sl.MAX_BYTES)
+        for seconds in (30, 180, 200, sl.MAX_SECONDS):
+            self.assertLess(seconds * sl.max_kbps(seconds) * 1000 / 8, sl.MAX_BYTES)
+        self.assertEqual(sl.max_kbps(60), sl.MAX_KBPS)
 
 
 @unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg and ffprobe")
