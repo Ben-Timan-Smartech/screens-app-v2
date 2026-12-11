@@ -1487,7 +1487,7 @@ const SidebarItem = ({ icon, label, current, count, onClick, muted, liveDot }) =
   );
 };
 
-// "Beta" pill for pages still being built (the Billboard page, for now).
+// "Beta" pill for pages still being built (the billboard, for now).
 const BetaTag = () => (
   <span style={{
     fontSize: 9.5, fontWeight: 600, letterSpacing: '0.08em', textTransform: 'uppercase',
@@ -1710,8 +1710,8 @@ const Sidebar = ({ current = 'dashboard', orgName = 'Smartech Group' }) => {
         {can(user, 'events.view') && (
           <SidebarItem icon={<Icon.schedule />} label="Events" current={current === 'events'} onClick={() => navigate('/events')} />
         )}
-        {can(user, 'billboard.view') && (
-          <SidebarItem icon={<Icon.billboard />} label={<>Billboard <BetaTag /></>} current={current === 'billboard'} onClick={() => navigate('/billboard')} />
+        {can(user, 'ads.view') && (
+          <SidebarItem icon={<Icon.billboard />} label="Advertising" current={current === 'advertising'} onClick={() => navigate('/advertising')} />
         )}
         {/* v0.1.56: Schedules hidden. The page still exists at
             /schedules for anyone who knows the URL, but it's not

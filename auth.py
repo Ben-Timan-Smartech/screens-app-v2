@@ -139,6 +139,11 @@ PERMISSIONS: dict[str, set[str]] = {
     "billboard.view":  {"owner"},
     "billboard.edit":  {"owner"},
 
+    # Advertising: brands booked on our screens. Confirming a booking puts it
+    # in front of customers, so editing is for admins, like events.
+    "ads.view":        {"owner", "super_admin", "admin", "manager"},
+    "ads.edit":        {"owner", "super_admin", "admin"},
+
     "activity.view":   {"owner", "super_admin", "admin", "manager"},
 
     # Remote console on in-store Windows PCs: PowerShell on the PC, a live

@@ -858,7 +858,9 @@ const EventsScreenContent = ({ event, fleet, editable, onChanged }) => {
 
 // Pick an ordered set of library clips for one or more screens. Clips play in
 // the order they're picked. Saving with none sends the screen back to the splash.
-const EventsContentPicker = ({ title, orientation, initial, saving, onSave, onClose }) => {
+// The Advertising page uses it too, where none just means none.
+const EventsContentPicker = ({ title, orientation, initial, saving, onSave, onClose, videosOnly,
+  emptyText = 'No clips: the screen loops the splash', emptySave = 'Use splash only' }) => {
   const [q, setQ] = useState('');
   const [picked, setPicked] = useState(initial || []);
   useEffect(() => {
@@ -870,7 +872,7 @@ const EventsContentPicker = ({ title, orientation, initial, saving, onSave, onCl
     const needle = q.trim().toLowerCase();
     const fit = (v) => (!orientation || !(v.width && v.height) ? 1 : ((v.height > v.width) === (orientation === 'portrait') ? 0 : 2));
     return (window.MOCK_VIDEOS || [])
-      .filter((v) => (v.mediaUrl || v.url) && !v.pendingSync)
+      .filter((v) => (v.mediaUrl || v.url) && !v.pendingSync && !(videosOnly && v.type === 'image'))
       .filter((v) => !needle || [v.title, v.brand, v.product].some((x) => String(x || '').toLowerCase().includes(needle)))
       .sort((a, b) => fit(a) - fit(b) || (b.uploadedAt || 0) - (a.uploadedAt || 0))
       .slice(0, 60);
@@ -949,11 +951,11 @@ const EventsContentPicker = ({ title, orientation, initial, saving, onSave, onCl
           <span className="tnum" style={{ fontSize: 12, color: 'var(--ink-4)', flex: 1 }}>
             {picked.length
               ? `${picked.length} clip${picked.length === 1 ? '' : 's'} · ${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, '0')}`
-              : 'No clips: the screen loops the splash'}
+              : emptyText}
           </span>
           <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
           <Button variant="primary" size="sm" disabled={saving} onClick={() => onSave(picked)}>
-            {saving ? 'Saving…' : picked.length ? 'Save' : 'Use splash only'}
+            {saving ? 'Saving…' : picked.length ? 'Save' : emptySave}
           </Button>
         </div>
       </div>

@@ -63,6 +63,9 @@ COPY video-recipe.json /app/video-recipe.json
 # copies from the media bucket. serve.py imports it, so it must ship.
 COPY media_copies.py   /app/media_copies.py
 COPY billboard.py      /app/billboard.py
+# Advertising bookings, and the loop plan they share with the screen-copies job.
+COPY advertising.py    /app/advertising.py
+COPY stitched_loop.py  /app/stitched_loop.py
 COPY pc_console.py     /app/pc_console.py
 COPY app/            /app/app/
 COPY brand/          /app/brand/

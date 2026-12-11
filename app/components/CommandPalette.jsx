@@ -141,6 +141,15 @@ const buildCommands = () => [
     run: () => navigate('/sync-groups'),
   },
   {
+    id: 'nav.advertising',
+    label: 'Go to Advertising',
+    hint: 'Brand bookings and proof of play',
+    description: 'Book brands on our screens by date and share of the loop, and get proof they played. The Times Square billboard is here too.',
+    keywords: 'ads brands bookings campaigns holt billboard times square share of voice proof of play',
+    perm: 'ads.view',
+    run: () => navigate('/advertising'),
+  },
+  {
     id: 'nav.activity',
     label: 'Go to Activity log',
     hint: 'Recent CMS + screen events',

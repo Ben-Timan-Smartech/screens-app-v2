@@ -23,7 +23,9 @@ COPY drive_client.py   /app/drive_client.py
 COPY video_recipe.py   /app/video_recipe.py
 COPY video-recipe.json /app/video-recipe.json
 COPY media_copies.py   /app/media_copies.py
+COPY stitched_loop.py  /app/stitched_loop.py
 COPY jobs/screen_copies/main.py /app/main.py
+COPY jobs/screen_copies/loop_job.py /app/loop_job.py
 
 ENV SCREEN_COPIES_RECIPE=/app/video-recipe.json
 CMD ["python", "-u", "main.py"]

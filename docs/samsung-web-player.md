@@ -123,7 +123,8 @@ can't be sent back), waits, and starts on the group's moment. Give the video's s
 second or two more than the video's length, so there's time to get back, and
 make its first and last half second the same still picture, so the wait doesn't
 show. Several videos in a row change with a short blank, so join them into one
-file for a synced set.
+file for a synced set. **Advertising** in the CMS does that for brands, and shares the
+screen time out between them (see `advertising.md`).
 
 ## Known limits (v1)
 
