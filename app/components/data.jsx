@@ -98,7 +98,7 @@ const deviceTypeSummary = (rows) => countDeviceTypes(rows)
 const liveScreenToRow = (ls) => {
   const loc = ls.location || {};
   const items = ls.currentItems || [];
-  const currentItem = items[0];
+  const now = playingNow(ls);
   // v0.1.81: an operator rename (POST /api/screens/<id>/name, flagged
   // nameSetByOperator on the server) is authoritative — it overrides the
   // auto name. The auto name is now just the screen code; the concept is
@@ -129,8 +129,10 @@ const liveScreenToRow = (ls) => {
     webHost:    ls.webHost || null,
     playing:    ls.contentMode === 'web'
                   ? `Web page · ${ls.webHost || 'no URL'}`
-                  : (currentItem?.title || null),
-    brand:      ls.contentMode === 'web' ? null : (currentItem?.brand || null),
+                  : (now.item?.title || null),
+    // Said instead when it has a playlist but none of it is cached.
+    notPlaying: now.note,
+    brand:      ls.contentMode === 'web' ? null : ((now.item || items[0])?.brand || null),
     status:     ls.online ? 'online' : 'offline',
     // v0.1.60: server now emits a stricter `live` flag — true when the
     // tablet is currently polling actively (within ~1.25× its poll
@@ -197,6 +199,25 @@ const playlistCache = (ls) => {
     // Why they're missing, when it's the same for all of them.
     why: [...new Set(states.map((c) => c.why).filter(Boolean))].join() || null,
   };
+};
+
+// Which of these videos the screen plays first, as an index (-1 for none).
+// The Android app leaves out the ones that aren't cached.
+const firstPlayable = (ls, items) => (items || []).findIndex((v) =>
+  typeof v?.url === 'string' && v.url.trim()
+  && (ls?.appFlavor === 'web' || (videoCache(ls, v)?.state || 'cached') === 'cached'));
+
+// What the lists say the screen is playing: { item, note }. A content test or
+// an event plays its own videos. `note` says why there's no item, when there
+// are videos but none of them is cached.
+const playingNow = (ls) => {
+  const items = (ls.previewRemainingSec > 0 && ls.previewItems?.length && ls.previewItems)
+    || (ls.event?.items?.length && ls.event.items)
+    || ls.currentItems || [];
+  const item = items[firstPlayable(ls, items)] || null;
+  if (item || !items.length) return { item, note: null };
+  const asList = { ...ls, event: null, previewRemainingSec: 0 };
+  return { item, note: items.some((v) => videoCache(asList, v)?.state === 'loading') ? 'Downloading new videos' : 'Nothing playing' };
 };
 
 // Schedules cleared until the user creates one. The Schedules screen still
@@ -333,4 +354,4 @@ const heavyBadge = (v) => {
   return null;
 };
 
-Object.assign(window, { MOCK_BRANDS, MOCK_STORES, MOCK_VIDEOS, MOCK_ACTIVITY, MOCK_SCREENS_STORE, MOCK_SCHEDULES, MOCK_USERS, ROLE_LABEL, LOCATION_TAXONOMY, DEVICE_TYPES, deviceTypeOf, countDeviceTypes, deviceTypeSummary, videoCache, playlistCache, CACHE_MIN_FREE_BYTES, liveScreenToRow, allStores, isOfficeStore, heavyReasons, isHeavy, heavyBadge });
+Object.assign(window, { MOCK_BRANDS, MOCK_STORES, MOCK_VIDEOS, MOCK_ACTIVITY, MOCK_SCREENS_STORE, MOCK_SCHEDULES, MOCK_USERS, ROLE_LABEL, LOCATION_TAXONOMY, DEVICE_TYPES, deviceTypeOf, countDeviceTypes, deviceTypeSummary, videoCache, playlistCache, firstPlayable, playingNow, CACHE_MIN_FREE_BYTES, liveScreenToRow, allStores, isOfficeStore, heavyReasons, isHeavy, heavyBadge });

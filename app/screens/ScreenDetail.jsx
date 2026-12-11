@@ -1253,19 +1253,10 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
   // tablet is currently online — that's what the tablet picks up next poll.
   // Use it for offline screens too so the CMS shows the queued playlist.
   const playlist = hasHistory ? (lastKnown.currentItems || []) : [];
-  // "Now playing" only makes sense when the tablet is actually online.
-  // During a content test the screen is playing the test clip, not the list;
-  // during an event it's playing the event.
-  const current = isLive
-    ? ((lastKnown?.previewRemainingSec > 0 && lastKnown?.previewItems?.[0])
-       || lastKnown?.event?.items?.[0]
-       || playlist[0])
-    : null;
   const totalDurationSec = playlist.reduce((a, v) => a + (v.durationSec || 15), 0);
   // Which of them are cached on the screen. The Android app skips the rest.
   const cacheSum = playlistCache(lastKnown);
-  const firstPlaying = playlist.findIndex((v) => typeof v.url === 'string' && v.url.trim()
-    && (isWeb || (videoCache(lastKnown, v)?.state || 'cached') === 'cached'));
+  const firstPlaying = firstPlayable(lastKnown, playlist);
   // v0.2.x: which playlist items are too heavy for the older screens. Prefer the
   // library record (carries the scanned dims + heavy flag) and fall back to the
   // pushed item itself. isHeavy is a global from data.jsx.
@@ -1830,9 +1821,9 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                     at a glance. */}
                 <StatusDot status={isOnline ? 'online' : 'offline'} pulse={isLive} />
                 <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>
-                  {isLive && current ? 'Now playing'
-                   : isLive            ? 'Connected, idle'
-                   : isOnline && current ? 'Last seen playing'
+                  {isLive && screen.playing ? 'Now playing'
+                   : isLive            ? (screen.notPlaying || 'Connected, idle')
+                   : isOnline && screen.playing ? 'Last seen playing'
                    : isOnline           ? 'Online'
                    : 'Offline'}
                 </span>

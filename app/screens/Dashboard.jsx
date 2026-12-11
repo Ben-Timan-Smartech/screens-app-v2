@@ -130,7 +130,7 @@ const ScreenTile = ({ screen }) => {
           {online && screen.playing
             ? <>{screen.brand ? `${screen.brand} · ` : ''}{screen.playing}</>
             : online
-              ? 'Waiting for content'
+              ? (screen.notPlaying || 'Waiting for content')
               : 'Last seen ' + lastSeen}
         </div>
       </div>
