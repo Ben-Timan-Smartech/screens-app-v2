@@ -859,15 +859,17 @@ const EventsScreenContent = ({ event, fleet, editable, onChanged }) => {
 // Pick an ordered set of library clips for one or more screens. Clips play in
 // the order they're picked. Saving with none sends the screen back to the splash.
 // The Advertising page uses it too, where none just means none.
-const EventsContentPicker = ({ title, orientation, initial, saving, onSave, onClose, videosOnly,
+// `onWatch(video)` adds a play button to each row; `locked` while that's open.
+const EventsContentPicker = ({ title, orientation, initial, saving, onSave, onClose, videosOnly, onWatch, locked,
   emptyText = 'No clips: the screen loops the splash', emptySave = 'Use splash only' }) => {
   const [q, setQ] = useState('');
   const [picked, setPicked] = useState(initial || []);
   useEffect(() => {
+    if (locked) return undefined;
     const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  }, [onClose, locked]);
   const results = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const fit = (v) => (!orientation || !(v.width && v.height) ? 1 : ((v.height > v.width) === (orientation === 'portrait') ? 0 : 2));
@@ -942,6 +944,10 @@ const EventsContentPicker = ({ title, orientation, initial, saving, onSave, onCl
                   <span style={{ fontSize: 11, color: !orientation || portrait === (orientation === 'portrait') ? 'var(--ink-3)' : 'var(--warn)', flexShrink: 0 }}>
                     {portrait ? 'Portrait' : 'Landscape'}
                   </span>
+                )}
+                {onWatch && v.type !== 'image' && (
+                  <Button variant="ghost" size="sm" icon={<Icon.play size={11} />} title={`Watch ${v.title}`}
+                          onClick={(e) => { e.preventDefault(); onWatch(v); }} />
                 )}
               </label>
             );
