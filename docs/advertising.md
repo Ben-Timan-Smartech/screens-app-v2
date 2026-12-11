@@ -18,8 +18,11 @@ Scheduler; only its proof of play is kept here.
    their screen copies first, which are made within the hour.
 2. **Advertising > New booking**: brand, dates, share and videos. The strip shows
    who plays when. If the day is over 100%, or a video isn't ready, it says so.
-3. **Confirm**. The loop is made up to a week ahead of the day it's needed. Use
-   **Watch the loop** to see it first.
+3. **Confirm**. The loop is made up to a week ahead of the day it's needed.
+
+Press any picture to watch it: a brand's video, or the whole loop, with the strip
+underneath to jump between brands. Until the loop is made it plays the brands'
+videos in the same order, so it can be watched before anything's confirmed.
 
 Shares not booked go to our own videos (**Screens and our videos** on the card).
 

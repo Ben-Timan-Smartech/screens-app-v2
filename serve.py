@@ -4383,7 +4383,7 @@ def _ads_day(p: dict, bookings: list[dict], day: str) -> dict | None:
            "plan": None, "problem": None, "loop": None}
     try:
         key, spec = _ads_spec(p, entries)
-        out["plan"] = advertising.show_plan(advertising.plan(spec), entries)
+        out["plan"] = advertising.show_plan(advertising.plan(spec), entries, spec)
     except advertising.AdError as e:
         out["problem"] = str(e)
         return out
@@ -11921,12 +11921,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Detection: a Drive file ID has no slashes after /media/ and
         # matches the alphanumeric/underscore/hyphen alphabet — see
         # drive_client.looks_like_drive_id.
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        via_bucket = (query.get("via") or [""])[0] == "bucket"
         m_loop = re.match(r"^/media/loop/([0-9a-f]{64})\.mp4$", self.path.split("?", 1)[0])
         if m_loop and _COPY_MAP is not None:
             sha = m_loop.group(1)
             with _STATE_LOCK:
                 size = next((r["bytes"] for r in _ads["loops"].values() if r.get("sha256") == sha), 0)
-            self._serve_media_from_drive("loop", head_only,
+            self._serve_media_from_drive("loop", head_only, via_bucket=via_bucket,
                                          copy_rec={"object": media_copies.object_name_for(sha), "bytes": size})
             return
         if self.path.startswith("/media/"):
@@ -11937,9 +11939,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 and "/" not in seg
                 and drive_client.looks_like_drive_id(seg)
             ):
-                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                self._serve_media_from_drive(seg, head_only,
-                                             via_bucket=(query.get("via") or [""])[0] == "bucket")
+                self._serve_media_from_drive(seg, head_only, via_bucket=via_bucket)
                 return
 
         path = Path(self.translate_path(self.path))
