@@ -159,6 +159,8 @@ const Router = () => {
       return <Schedules initialMode={rest[0] === 'new' ? 'create' : 'list'} />;
     case 'events':
       return <Events />;
+    case 'advertising':
+      return <Advertising key={rest[1]} view={rest[0]} id={rest[1]} />;
     case 'billboard':
       return <Billboard />;
     case 'activity':

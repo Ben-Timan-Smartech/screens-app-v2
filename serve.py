@@ -53,6 +53,8 @@ import video_recipe  # noqa: E402  (the shared screen video recipe; stdlib only)
 import media_copies  # noqa: E402  (screen copies in Cloud Storage; stdlib only)
 import billboard     # noqa: E402  (Times Square billboard page for SEDNA Creator; stdlib only)
 import pc_console    # noqa: E402  (remote console for in-store Windows PCs; stdlib only)
+import advertising   # noqa: E402  (brands booked on our screens, and proof they played; stdlib only)
+import stitched_loop  # noqa: E402  (several brands' videos in one loop; only its sums run here)
 
 PROJECT = Path(__file__).resolve().parent
 APP_DIR = PROJECT / "app"
@@ -841,6 +843,10 @@ TMRW_DETAILS_JSON = Path(os.environ.get("SCREENS_TMRW_DETAILS_PATH", _state_path
 MANUAL_PRICES_JSON = Path(os.environ.get("SCREENS_MANUAL_PRICES_PATH", _state_path_default("manual_prices.json")))
 # Times Square billboard: the private link SEDNA Creator plays (see billboard.py).
 BILLBOARD_JSON = Path(os.environ.get("SCREENS_BILLBOARD_PATH", _state_path_default("billboard.json")))
+# Advertising bookings (see advertising.py), and a folder of proof of play:
+# <placement>/<day>.json, plus photos.
+ADS_JSON = Path(os.environ.get("SCREENS_ADS_PATH", _state_path_default("advertising.json")))
+ADS_PROOF_DIR = Path(os.environ.get("SCREENS_ADS_PROOF_DIR", _state_path_default("ad_proof")))
 # Where the Billboard Scheduler (bookings) lives, for the CMS page's link to it.
 BILLBOARD_SCHEDULER_URL = os.environ.get("SCREENS_BILLBOARD_SCHEDULER_URL", "").strip()
 # v0.2.26: dated promotions (see _promotions).
@@ -928,6 +934,7 @@ _manual_prices: dict[str, dict] = {}
 # Billboard: {feedKey, createdAt, createdBy}. Written only when someone makes
 # a new link, never on a request path.
 _billboard: dict = {}
+_ads: dict = advertising.default_data()      # see "Advertising" below
 # v0.2.26: {"entries": [{id, source, sku, name, city, currency, start, end,
 # price, was}], "lastActive": [ids live at the last check], "v": stamp}
 _promotions: dict = {"entries": [], "lastActive": []}
@@ -4024,6 +4031,413 @@ def _promo_tick(now: float | None = None) -> tuple[bool, list[str]]:
     return True, _push_promo_change(keys)
 
 
+# ── Advertising ───────────────────────────────────────────────────────
+# Brands booked on our screens (advertising.py says what a placement, a
+# booking and a loop are). In the background, _ads_thread keeps the screens on
+# the loop their bookings call for, has the screen-copies job make loops
+# before they're needed, and saves the proof of play.
+#
+# The loop goes in a screen's own playlist, so an event still plays over it.
+# What the screen had before is kept in _ads["live"] and comes back when the
+# bookings end. A playlist someone pushes by hand meanwhile is left alone.
+_ADS_TICK_SEC = 15
+_ADS_LOOP_MAX_SEC = 45 * 60       # a loop not made by now isn't coming
+_ADS_PROOF_SAVE_SEC = 120
+_ADS_PHOTO_MAX_BYTES = 6 * 1024 * 1024
+_ADS_BILLBOARD = "times-square"   # the billboard's name in the proof records
+_ADS_KEPT = ("items", "mixSplash", "contentMode")   # of a screen, under a loop
+_ads_save_lock = threading.Lock()
+_ads_wake = threading.Event()
+
+
+def _ads_proof_read(placement: str, date: str) -> dict | None:
+    try:
+        return json.loads((ADS_PROOF_DIR / placement / f"{date}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+_ad_proof = advertising.Proof(read=_ads_proof_read)
+
+
+def _ads_save() -> None:
+    """Write advertising.json. Not inside _STATE_LOCK: the disk can be slow."""
+    with _ads_save_lock:
+        with _STATE_LOCK:
+            text = json.dumps(_ads)
+        _atomic_write_text(ADS_JSON, text)
+
+
+def _ads_save_proof() -> None:
+    for placement, date, text in _ad_proof.to_save():
+        _atomic_write_text(ADS_PROOF_DIR / placement / f"{date}.json", text)
+
+
+def _ads_find(kind: str, wanted: str) -> dict | None:
+    return next((x for x in _ads[kind] if x.get("id") == wanted), None)
+
+
+def _ads_source(video: dict) -> dict:
+    """A booked video, for advertising.loop_spec: what to stitch and how long
+    it runs, or why it can't be used yet."""
+    url = _media_path(video.get("url"))
+    drive_id = _drive_id_from_media(url)
+    if drive_id:
+        rec = _copy_for_drive_id(drive_id)
+        if rec and rec.get("durationSec"):
+            return {"src": rec["object"], "seconds": stitched_loop.whole_seconds(rec["durationSec"])}
+        bad = _COPY_MAP.snapshot()[1].get(drive_id) if _COPY_MAP is not None else None
+        if bad:
+            return {"why": f"it can't be prepared for the screens ({bad.get('error') or 'no reason given'})."}
+        return {"why": "it's still being prepared for the screens. That takes up to an hour after it's added."}
+    if url.startswith("/uploaded/"):
+        v = next((v for v in _load_library().get("videos") or [] if _media_path(v.get("mediaUrl")) == url), None)
+        if v and not v.get("durationSec"):
+            return {"why": "the library doesn't know how long it is."}
+        if v:
+            return {"src": auth.PUBLIC_URL.rstrip("/") + urllib.parse.quote(url, safe="/%"),
+                    "seconds": stitched_loop.whole_seconds(float(v["durationSec"]))}
+    return {"why": "it isn't in the library any more."}
+
+
+def _ads_spec(p: dict, entries: list[dict]) -> tuple[str, dict]:
+    """(loop key, what to stitch) for a day's mix, or AdError if it can't be done."""
+    spec = advertising.loop_spec(entries, p["orientation"], _ads_source)
+    advertising.plan(spec)
+    return advertising.loop_key(spec), spec
+
+
+def _ads_screens(p: dict) -> list[str]:
+    """The screens a placement plays on. Caller must hold _STATE_LOCK."""
+    return [d for d, st in _per_screen.items() if st.get("syncGroup") == p["group"] and d in _screens]
+
+
+def _ads_change(device_id: str, now: float, **fields) -> dict | None:
+    """Edit a screen's own playlist. Returns the event holding the screen, if
+    one is (it keeps playing). Caller must hold _STATE_LOCK."""
+    st = _ensure_screen_state(device_id)
+    _cancel_preview_on(st)
+    dest, ev = _edit_target(device_id, _ADS_KEPT)
+    dest.update(fields)
+    st["revision"] = int(st.get("revision") or 0) + 1
+    st["pushedAt"] = now
+    return ev
+
+
+def _ads_give_back(device_id: str, before: dict, now: float) -> bool:
+    """Put back what a screen had before the loop, unless something else has
+    been put on it since. Caller must hold _STATE_LOCK."""
+    if device_id not in _per_screen or not advertising.is_loop(_own_items(device_id)):
+        return False
+    fields = {"items": list(before.get("items") or []), "mixSplash": before.get("mixSplash") is not False}
+    if before.get("contentMode") == "web":
+        fields["contentMode"] = "web"
+    _ads_change(device_id, now, **fields)
+    return True
+
+
+def _ads_put_back(p: dict, now: float, log: list[str]) -> bool:
+    """The bookings are over: every screen gets its own playlist back.
+    Caller must hold _STATE_LOCK."""
+    live = _ads["live"].pop(p["id"])
+    back = [d for d, before in live["before"].items() if _ads_give_back(d, before, now)]
+    if back:
+        _reset_group_loop_epoch(p["group"], now)
+        _save_per_screen_soon()
+        _save_events()
+        log.append(f"{p['name']}: advertising finished, {len(back)} screens back on their own playlists")
+    return True
+
+
+def _ads_put_on(p: dict, key: str, entries: list[dict], now: float, log: list[str]) -> bool:
+    """Put a placement's screens on a loop that's ready. Caller must hold
+    _STATE_LOCK."""
+    item = advertising.playlist_item(p, key, _ads["loops"][key])
+    keys = [e["key"] for e in entries]
+    live = _ads["live"].get(p["id"])
+    changed = live is None or live["loop"] != key or live["keys"] != keys
+    if live is None:
+        live = _ads["live"][p["id"]] = {"before": {}}
+    if changed:
+        live.update(loop=key, keys=keys, since=round(now))
+        log.append(f"{p['name']}: now playing " + ", ".join(f"{e['brand']} {e['share']:g}%" for e in entries))
+    before = live["before"]
+    members = _ads_screens(p)
+    restart = moved = False
+    for d in members:
+        have = _own_items(d)
+        if advertising.is_loop(have):
+            if d not in before:
+                before[d] = {}                 # it joined the group and was handed the loop
+                changed = True
+            if have[0]["id"] == item["id"]:
+                continue
+        elif d in before:
+            continue                           # someone has put something else on it by hand
+        if d not in before:
+            _cancel_preview_on(_ensure_screen_state(d))
+            own, _ev = _edit_target(d, _ADS_KEPT)
+            before[d] = {k: own.get(k) for k in _ADS_KEPT}
+        fields = {"items": [item], "mixSplash": False}
+        if before[d].get("contentMode") == "web":
+            fields["contentMode"] = "playlist"
+        restart |= _ads_change(d, now, **fields) is None
+        moved = True
+    for d in [d for d in before if d not in members]:     # left the group
+        moved |= _ads_give_back(d, before.pop(d), now)
+        changed = True
+    if moved:
+        _save_per_screen_soon()
+        _save_events()
+    if restart:
+        _reset_group_loop_epoch(p["group"], now)
+    for e in entries:
+        b = _ads_find("bookings", e["key"])
+        if b is not None and not b.get("firstOnAt"):
+            b["firstOnAt"] = round(now)
+            changed = True
+    return changed or moved
+
+
+def _ads_check(p: dict, now: float, wanted: list, log: list[str]) -> bool:
+    """Bring one placement's screens into line with its bookings, and add the
+    loops it needs to `wanted`, soonest first. True if anything to save
+    changed. Caller must hold _STATE_LOCK."""
+    today = _city_today(p["city"], now)
+    entries = None if p.get("paused") else advertising.mix(p, _ads["bookings"], today)
+    key = None
+    for day in [] if p.get("paused") else [today] + advertising.coming_up(p["id"], _ads["bookings"], today):
+        mixed = advertising.mix(p, _ads["bookings"], day)
+        try:
+            found = _ads_spec(p, mixed) if mixed else None
+        except advertising.AdError:
+            continue                           # the Advertising page says what's wrong
+        if found:
+            wanted.append(found)
+            if day == today:
+                key = found[0]
+    if not entries:
+        return _ads_put_back(p, now, log) if p["id"] in _ads["live"] else False
+    if key is None or (_ads["loops"].get(key) or {}).get("state") != "ready":
+        return False                           # what's on stays on until the right loop is ready
+    return _ads_put_on(p, key, entries, now, log)
+
+
+def _ads_loop_record(key: str) -> dict | None:
+    """How the screen-copies job got on with a loop, if it has said yet."""
+    try:
+        raw = b"".join(chunk for *_rest, chunk in media_copies.stream_object(f"loops/{key}.json"))
+        return advertising.clean_result(json.loads(raw))
+    except Exception as e:
+        if getattr(e, "code", None) != 404:
+            print(f"[ads] couldn't read loop {key}: {e}", file=sys.stderr)
+        return None
+
+
+def _ads_run_job(spec: dict) -> None:
+    """Ask the screen-copies job to make one loop."""
+    if _COPY_MAP is None:
+        raise RuntimeError("loops are only made on the live server")
+    job = os.environ.get("SCREENS_LOOP_JOB", "").strip()      # projects/…/locations/…/jobs/…
+    if not job:
+        # The job sits in the same project and region as this server.
+        req = urllib.request.Request("http://metadata.google.internal/computeMetadata/v1/instance/region",
+                                     headers={"Metadata-Flavor": "Google"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            job = r.read().decode().strip().replace("/regions/", "/locations/") + "/jobs/screen-copies"
+    body = {"overrides": {"taskCount": 1, "containerOverrides": [
+        {"env": [{"name": "AD_LOOP_SPEC", "value": json.dumps(spec)}]}]}}
+    req = urllib.request.Request(f"https://run.googleapis.com/v2/{job}:run", data=json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {media_copies.token()}",
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        r.read()
+
+
+def _ads_loops(wanted: list, now: float) -> bool:
+    """Move loop-making along by one step: one loop at a time, soonest needed
+    first. Talks to the network, so not inside _STATE_LOCK."""
+    def put(key, rec):
+        with _STATE_LOCK:
+            _ads["loops"][key] = rec
+        return True
+
+    with _STATE_LOCK:
+        busy = next(((k, dict(r)) for k, r in _ads["loops"].items() if r.get("state") == "building"), None)
+        todo = [(k, s) for k, s in wanted if k not in _ads["loops"]]
+    if busy:
+        key, rec = busy
+        got = _ads_loop_record(key)
+        # A finished loop is good whoever asked for it: two servers can both ask
+        # for a moment while a new version goes live.
+        if got and (got["state"] == "ready" or got.get("run") == rec.get("run")):
+            return put(key, {**got, "at": round(now)})
+        if now - rec["at"] > _ADS_LOOP_MAX_SEC:
+            return put(key, {"state": "failed", "at": round(now), "error": "It took too long."})
+        return False
+    if not todo:
+        return False
+    key, spec = todo[0]
+    got = _ads_loop_record(key)
+    if got and got["state"] == "ready":
+        return put(key, {**got, "at": round(now)})
+    run = secrets.token_hex(8)
+    try:
+        _ads_run_job({"key": key, "run": run, **spec})
+    except Exception as e:
+        print(f"[ads] couldn't start making loop {key}: {e}", file=sys.stderr)
+        return put(key, {"state": "failed", "at": round(now), "error": f"Couldn't start: {e}"[:200]})
+    return put(key, {"state": "building", "run": run, "at": round(now)})
+
+
+def _ads_tick(now: float) -> None:
+    wanted: list = []
+    log: list[str] = []
+    changed = False
+    with _STATE_LOCK:
+        for p in _ads["placements"]:
+            changed |= _ads_check(p, now, wanted, log)
+    if _ads_loops(wanted, now):
+        changed = True
+        _ads_wake.set()                        # go straight on to the next step
+    if changed:
+        _ads_save()
+    for text in log:
+        _log_activity(kind="push", text=text, icon="upload")
+
+
+def _ads_thread() -> None:
+    """Background daemon."""
+    saved = time.monotonic()
+    while True:
+        _ads_wake.wait(_ADS_TICK_SEC)
+        _ads_wake.clear()
+        try:
+            _ads_tick(time.time())
+            if time.monotonic() - saved >= _ADS_PROOF_SAVE_SEC:
+                saved = time.monotonic()
+                _ads_save_proof()
+        except Exception as e:
+            print(f"[ads] check failed: {e}", file=sys.stderr)
+            time.sleep(2)
+
+
+def _ads_note_playing(device_id: str, report: dict) -> None:
+    """A screen's heartbeat said what it's playing: count it if it's a loop."""
+    item = str(report.get("itemId") or "")
+    at = report.get("positionMs")
+    found = None
+    if item.startswith(advertising.LOOP_PREFIX) and report.get("state") == "playing" and at is not None:
+        with _STATE_LOCK:
+            for p in _ads["placements"]:
+                live = _ads["live"].get(p["id"])
+                if live and item == advertising.item_id(live["loop"]):
+                    meta = _screens.get(device_id) or {}
+                    found = (p["id"], _city_today(p["city"], report["receivedAt"]), device_id,
+                             meta.get("name") or device_id,
+                             {"key": live["loop"], **_ads["loops"][live["loop"]]}, list(live["keys"]))
+    if found:
+        _ad_proof.playing(*found, at / 1000, report["receivedAt"])
+    else:
+        _ad_proof.stopped(device_id)
+
+
+def _ads_billboard_seen(now: float, shot: bytes | None = None) -> None:
+    """The billboard's player checked in, or its Mac sent a picture. One
+    picture an hour is kept."""
+    date = _city_today("NYC", now)
+    if shot is None:
+        _ad_proof.beat(_ADS_BILLBOARD, date, now, gap=180)
+        return
+    name = f"{int(now // 3600)}.jpg"
+    kept = _ad_proof.day(_ADS_BILLBOARD, date).get("pictures") or []
+    if any(x["name"] == name for x in kept):
+        return
+    path = ADS_PROOF_DIR / _ADS_BILLBOARD / "pictures" / name
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(shot)
+    except OSError as e:
+        print(f"[ads] couldn't keep a billboard picture: {e}", file=sys.stderr)
+        return
+    _ad_proof.picture(_ADS_BILLBOARD, date, name, now)
+
+
+def _ads_when(ts: float, zone: str) -> str:
+    import datetime as _dt
+    try:
+        from zoneinfo import ZoneInfo
+        d = _dt.datetime.fromtimestamp(ts, ZoneInfo(zone))
+    except Exception:
+        d = _dt.datetime.fromtimestamp(ts, _dt.timezone.utc)
+    return f"{d.day} {d:%B %Y, %H:%M}"
+
+
+def _ads_day(p: dict, bookings: list[dict], day: str) -> dict | None:
+    """One day on one placement, for the CMS: who's in the loop, what it
+    looks like, and how far along it is. None when nothing's booked."""
+    entries = advertising.mix(p, bookings, day)
+    if not entries:
+        return None
+    out = {"day": day, "brands": [{k: e[k] for k in ("key", "brand", "share")} for e in entries],
+           "plan": None, "problem": None, "loop": None}
+    try:
+        key, spec = _ads_spec(p, entries)
+        out["plan"] = advertising.show_plan(advertising.plan(spec), entries)
+    except advertising.AdError as e:
+        out["problem"] = str(e)
+        return out
+    rec = _ads["loops"].get(key) or {}
+    out["loop"] = {"key": key, "state": rec.get("state") or "waiting", "error": rec.get("error"),
+                   "url": f"/media/loop/{rec['sha256']}.mp4" if rec.get("sha256") else None}
+    return out
+
+
+def _ads_booking_state(b: dict, today: str) -> str:
+    if b.get("status") != "confirmed":
+        return "draft"
+    return "coming" if today < b["startDate"] else "done" if today > b["endDate"] else "on"
+
+
+def _ads_payload(user: dict) -> dict:
+    """Everything the Advertising page shows."""
+    now = time.time()
+    with _STATE_LOCK:
+        bookings = _ads["bookings"]
+        today = {p["id"]: _city_today(p["city"], now) for p in _ads["placements"]}
+        groups: dict[str, int] = {}
+        for d, st in _per_screen.items():
+            if st.get("syncGroup") and d in _screens:
+                groups[st["syncGroup"]] = groups.get(st["syncGroup"], 0) + 1
+        places = []
+        for p in _ads["placements"]:
+            live = _ads["live"].get(p["id"])
+            item = advertising.item_id(live["loop"]) if live else None
+            screens = []
+            for d in _ads_screens(p):
+                meta = _screens[d]
+                own = _own_items(d)
+                screens.append({"id": d, "name": meta.get("name") or d,
+                                "online": _presence(meta.get("lastHeartbeat"), _per_screen[d].get("pollMode"), now)[1],
+                                "on": bool(item and own and own[0].get("id") == item)})
+            # The changes in the week ahead, whose loops are made by now, or
+            # else the next one after that.
+            later = advertising.coming_up(p["id"], bookings, today[p["id"]]) or sorted(
+                b["startDate"] for b in bookings if b["placementId"] == p["id"]
+                and b.get("status") == "confirmed" and b["startDate"] > today[p["id"]])[:1]
+            places.append({**p, "screens": sorted(screens, key=lambda s: s["name"]),
+                           "date": today[p["id"]], "liveSince": live["since"] if live else None,
+                           "today": _ads_day(p, bookings, today[p["id"]]),
+                           "coming": [_ads_day(p, bookings, d) for d in later]})
+        return {
+            "placements": places,
+            "bookings": [{**b, "state": _ads_booking_state(b, today.get(b["placementId"], ""))} for b in bookings],
+            "groups": [{"id": g, "screens": n} for g, n in sorted(groups.items())],
+            "cities": sorted(_CITY_ZONES),
+            "canEdit": auth.has_permission(user, "ads.edit"),
+        }
+
+
 def _promo_loop() -> None:
     """Background daemon: once a minute, start and end promotions on screen."""
     while True:
@@ -4208,6 +4622,7 @@ def _load_state_from_disk() -> None:
             (CARD_LINKS_JSON, "_card_links"),
             (MEDIA_DELIVERY_JSON, "_media_delivery"),
             (BILLBOARD_JSON, "_billboard"),
+            (ADS_JSON, "_ads"),
         ]:
             if not path.is_file():
                 continue
@@ -4249,6 +4664,9 @@ def _load_state_from_disk() -> None:
                 elif target_name == "_billboard":
                     _billboard.clear()
                     _billboard.update(raw)
+                elif target_name == "_ads":
+                    _ads.clear()
+                    _ads.update(advertising.load(raw))
                 elif target_name == "_media_delivery":
                     _media_delivery["stores"] = dict(raw.get("stores") or {})
                     _media_delivery["screens"] = dict(raw.get("screens") or {})
@@ -6159,6 +6577,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.path.split("?", 1)[0] == "/api/console/screenshot":
             self._serve_console_screenshot_upload()
             return
+        if self.path.split("?", 1)[0] == "/api/ads/photos":
+            self._serve_ads_photo()
+            return
         m_bb = re.match(r"^/api/billboard/([A-Za-z0-9_-]{16,64})/report$", self.path.split("?", 1)[0])
         if m_bb:
             self._serve_billboard_report(m_bb.group(1))
@@ -6949,6 +7370,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 "appVersion":       APP_VERSION,
                 "latestRelease":    _release_info(),
             })
+            return
+
+        if path == "/api/ads" or path.startswith("/api/ads/"):
+            self._serve_ads_get(path)
             return
 
         if path == "/api/billboard/watcher/shot":
@@ -7846,6 +8271,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"error": "bad_action"}, status=400)
             return
 
+        if path == "/api/ads/plan":
+            self._serve_ads_plan(body)
+            return
+        if path.startswith("/api/ads/"):
+            self._serve_ads_write("POST", path, body)
+            return
+
         # Billboard: make (or replace) the private link Creator plays. The
         # old link stops working straight away.
         if path == "/api/billboard/watcher-key":
@@ -8559,6 +8991,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 sg = state.get("syncGroup")
                 loop_ms = (int(float(_sync_groups[sg]["loopStartedAt"]) * 1000)
                            if sg and sg in _sync_groups else None)
+            if sync_report is not None and _ads["live"]:
+                _ads_note_playing(device_id, sync_report)
             self._send_json({
                 "ok":          True,
                 "revision":    state["revision"],
@@ -10159,6 +10593,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         body = self._read_json()
 
+        if path.startswith("/api/ads/"):
+            self._serve_ads_write("PATCH", path, body)
+            return
+
         # v0.2.15: PATCH /api/events/<id> — partial update. Only fields
         # in the body are touched. `state` isn't editable here — use
         # /start and /stop. If the event is currently ACTIVE, we accept
@@ -10406,6 +10844,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def _serve_api_delete(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path.startswith("/api/ads/"):
+            self._serve_ads_write("DELETE", path, {})
+            return
         # v0.2.15: DELETE /api/screens/<id>/preview ends a content test now
         # instead of waiting for it to time out. 404 no_preview when nothing
         # is running (already expired, or ended by an edit).
@@ -10590,6 +11031,255 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         )
         self._send_json({"ok": True})
 
+    # ── Advertising ────────────────────────────────────────────────
+
+    def _ads_bytes(self, data: bytes, ctype: str, name: str | None = None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if name:
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _ads_picture(self, path: Path) -> None:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            self._send_json({"error": "not_found"}, status=404); return
+        self._ads_bytes(data, "image/jpeg")
+
+    def _ads_photos(self, booking_id: str) -> list[dict]:
+        """The photos people have added to a booking, oldest first."""
+        with _STATE_LOCK:
+            found = [dict(x) for x in _ads["photos"] if x.get("bookingId") == booking_id]
+        return [{**x, "src": f"/api/ads/photos/{x['id']}"} for x in sorted(found, key=lambda x: x["at"])]
+
+    def _serve_ads_get(self, path: str) -> None:
+        user = self._require_perm("ads.view")
+        if user is None:
+            return
+        if path == "/api/ads":
+            self._send_json(_ads_payload(user)); return
+
+        m = re.match(r"^/api/ads/photos/([a-z0-9-]{1,40})$", path)
+        if m:
+            with _STATE_LOCK:
+                known = _ads_find("photos", m.group(1)) is not None
+            if not known:
+                self._send_json({"error": "not_found"}, status=404); return
+            self._ads_picture(ADS_PROOF_DIR / "photos" / f"{m.group(1)}.jpg"); return
+
+        m = re.match(r"^/api/ads/bookings/([a-z0-9-]{1,40})/proof(\.csv|\.html)?$", path)
+        if m:
+            with _STATE_LOCK:
+                b = dict(_ads_find("bookings", m.group(1)) or {})
+                p = dict(_ads_find("placements", b.get("placementId") or "") or {})
+            if not b or not p:
+                self._send_json({"error": "not_found"}, status=404); return
+            self._serve_ads_booking_proof(b, p, m.group(2)); return
+
+        # The billboard is the owner's until it goes live, so its proof is too.
+        m = re.match(r"^/api/ads/billboard/(?:proof(\.html)?|pictures/(\d{1,12}\.jpg))$", path)
+        if m:
+            if self._require_perm("billboard.view") is None:
+                return
+            if m.group(2):
+                self._ads_picture(ADS_PROOF_DIR / _ADS_BILLBOARD / "pictures" / m.group(2)); return
+            self._serve_ads_billboard_proof(as_page=bool(m.group(1))); return
+        self._send_json({"error": "not_found"}, status=404)
+
+    def _serve_ads_booking_proof(self, b: dict, p: dict, kind: str | None) -> None:
+        today = _city_today(p["city"])
+        until = min(b["endDate"], today)
+        days = [(d, _ad_proof.day(p["id"], d)) for d in advertising.days_between(b["startDate"], until)]
+        if kind == ".csv":
+            name = re.sub(r"[^A-Za-z0-9]+", "-", f"{b['brand']} {p['name']} proof of play").strip("-") + ".csv"
+            self._ads_bytes(advertising.booking_csv(b, days).encode("utf-8"), "text/csv; charset=utf-8", name); return
+        report = advertising.booking_report(b, days)
+        photos = self._ads_photos(b["id"])
+        if kind == ".html":
+            pics = [{"src": x["src"], "caption": x.get("caption") or _ads_when(x["at"], _CITY_ZONES[p["city"]])}
+                    for x in photos]
+            self._ads_bytes(advertising.booking_html(b, p["name"], report, pics, until).encode("utf-8"),
+                            "text/html; charset=utf-8"); return
+        self._send_json({"booking": {**b, "state": _ads_booking_state(b, today)}, "place": p["name"],
+                         "until": until, "report": report, "photos": photos})
+
+    def _serve_ads_billboard_proof(self, as_page: bool) -> None:
+        """?from=&to= (days in New York), and &brand= for the page's heading."""
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
+        today = _city_today("NYC")
+        last = min(q.get("to") or today, today)
+        first = q.get("from") or last
+        dates = advertising.days_between(first, last)
+        if not dates or len(dates) > advertising.MAX_DAYS:
+            self._send_json({"error": "bad_dates", "detail": "Choose a first day and a last day, up to a year apart."},
+                            status=400); return
+        days = [(d, _ad_proof.day(_ADS_BILLBOARD, d)) for d in dates]
+        pics = [{"src": f"/api/ads/billboard/pictures/{x['name']}", "caption": _ads_when(x["at"], billboard.TIMEZONE)}
+                for _d, r in days for x in r.get("pictures") or []]
+        if as_page:
+            brand = " ".join((q.get("brand") or "").split())[:60]
+            page = advertising.billboard_html("Times Square", brand, first, last, days, pics)
+            self._ads_bytes(page.encode("utf-8"), "text/html; charset=utf-8"); return
+        self._send_json({"first": first, "last": last, "pictures": pics, "days": [
+            {"date": d, "seconds": r.get("seconds") or 0, "pictures": len(r.get("pictures") or [])} for d, r in days]})
+
+    def _serve_ads_write(self, method: str, path: str, body: dict) -> None:
+        user = self._require_perm("ads.edit")
+        if user is None:
+            return
+        try:
+            with _STATE_LOCK:
+                status, text = self._ads_write(method, path, body, user.get("display_name") or "")
+        except advertising.AdError as e:
+            self._send_json({"error": "invalid", "detail": str(e)}, status=400); return
+        if status != 200:
+            self._send_json({"error": "not_found" if status == 404 else "refused", "detail": text}, status=status)
+            return
+        _ads_save()
+        _ads_wake.set()
+        if text:
+            _log_activity("settings", text, who=user.get("display_name"), icon="schedule")
+        self._send_json(_ads_payload(user))
+
+    def _ads_write(self, method: str, path: str, body: dict, who: str) -> tuple[int, str | None]:
+        """Make one change: (200, what to put in the activity log), or a 4xx
+        status and what to tell the person. Caller must hold _STATE_LOCK."""
+        m = re.match(r"^/api/ads/(placements|bookings|loops|photos)(?:/([a-z0-9-]{1,40})(?:/(retake|retry))?)?$", path)
+        if not m:
+            return 404, None
+        kind, one, act = m.groups()
+        if kind == "loops":
+            if method != "POST" or act != "retry" or (_ads["loops"].get(one) or {}).get("state") != "failed":
+                return 404, "That loop isn't waiting to be tried again."
+            del _ads["loops"][one]
+            return 200, None
+        thing = _ads_find(kind, one) if one else None
+        if one and thing is None:
+            return 404, "It's gone. Someone else may have deleted it."
+        if not act and method != {True: "PATCH", False: "POST"}[bool(one)] and not (one and method == "DELETE"):
+            return 404, None
+        if kind == "photos":
+            if method != "DELETE":
+                return 404, None
+            _ads["photos"].remove(thing)
+            return 200, None
+        if kind == "placements":
+            return self._ads_write_placement(method, thing, act, body)
+        if act:
+            return 404, None
+        return self._ads_write_booking(method, thing, body, who)
+
+    def _ads_write_placement(self, method: str, thing: dict | None, act: str | None, body: dict) -> tuple[int, str | None]:
+        if act:
+            live = _ads["live"].get(thing["id"])
+            if act != "retake" or method != "POST":
+                return 404, None
+            if not live:
+                return 409, "There's no loop on at the moment."
+            for d in list(live["before"]):
+                if not advertising.is_loop(_own_items(d)):
+                    del live["before"][d]
+            return 200, f"Put the advertising loop back on every screen in {thing['name']}"
+        if method == "DELETE":
+            if any(b["placementId"] == thing["id"] for b in _ads["bookings"]):
+                return 409, "It has bookings, so it stays for their proof of play."
+            _ads["placements"].remove(thing)
+            return 200, f"Removed {thing['name']} from Advertising"
+        new = {"paused": False, "orientation": "portrait", "house": {"brand": "tm:rw", "videos": []},
+               **(thing or {}), **advertising.clean_placement(body, _CITY_ZONES)}
+        for k, why in (("name", "Give it a name."), ("group", "Choose the sync group it plays on."),
+                       ("city", "Choose the city it's in.")):
+            if not new.get(k):
+                raise advertising.AdError(why)
+        if any(p is not thing and p["group"] == new["group"] for p in _ads["placements"]):
+            raise advertising.AdError("Those screens are already in Advertising.")
+        if not thing:
+            _ads["placements"].append({**new, "id": advertising.new_id("pl")})
+            return 200, f"Added {new['name']} to Advertising"
+        if new["group"] != thing["group"] and thing["id"] in _ads["live"]:
+            raise advertising.AdError("Pause it first, then change which screens it's on.")
+        was = thing.get("paused")
+        thing.update(new)
+        if bool(was) == bool(new["paused"]):
+            return 200, f"Changed {new['name']} in Advertising"
+        return 200, f"{'Paused' if new['paused'] else 'Restarted'} advertising on {new['name']}"
+
+    def _ads_write_booking(self, method: str, thing: dict | None, body: dict, who: str) -> tuple[int, str | None]:
+        if method == "DELETE":
+            if thing.get("firstOnAt"):
+                return 409, "It has played, so it stays for its proof of play. Take it off the schedule instead."
+            _ads["bookings"].remove(thing)
+            return 200, f"Deleted the {thing['brand']} booking"
+        now = round(time.time())
+        new = {"status": "draft", "videos": [], "notes": "", **(thing or {}), **advertising.clean_booking(body)}
+        if thing and thing.get("firstOnAt") and new["placementId"] != thing["placementId"]:
+            raise advertising.AdError("It has already played, so it can't move. Make a new booking.")
+        if not thing:
+            new.update(id=advertising.new_id("bk"), createdAt=now, createdBy=who)
+        new.update(updatedAt=now, updatedBy=who)
+        advertising.check_booking(new, _ads["placements"], _ads["bookings"])
+        was = thing["status"] if thing else "draft"
+        if thing:
+            thing.update(new)
+        else:
+            _ads["bookings"].append(new)
+        dates = f"{advertising.say_date(new['startDate'])} to {advertising.say_date(new['endDate'])}"
+        did = ("Confirmed" if new["status"] == "confirmed" else "Took off") if new["status"] != was else \
+              ("Changed" if thing else "Added")
+        return 200, f"{did} the {new['brand']} booking, {dates}"
+
+    def _serve_ads_plan(self, body: dict) -> None:
+        """POST /api/ads/plan: what a booking would do to the loop, before
+        it's saved."""
+        if self._require_perm("ads.view") is None:
+            return
+        try:
+            with _STATE_LOCK:
+                b = {**advertising.clean_booking(body), "id": str(body.get("id") or "new"), "status": "confirmed"}
+                others = [x for x in _ads["bookings"] if x["id"] != b["id"]]
+                advertising.check_booking(b, _ads["placements"], others)
+                p = _ads_find("placements", b["placementId"])
+                day = max(b["startDate"], min(b["endDate"], _city_today(p["city"])))
+                out = _ads_day(p, others + [b], day)
+        except advertising.AdError as e:
+            out = {"problem": str(e)}
+        self._send_json(out)
+
+    def _serve_ads_photo(self) -> None:
+        """POST /api/ads/photos?booking=<id>&caption=<text>: one JPEG, which
+        the page has already made smaller."""
+        user = self._require_perm("ads.edit")
+        if user is None:
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > _ADS_PHOTO_MAX_BYTES:
+            self._send_json({"error": "bad_size", "detail": "That photo is too big."}, status=413); return
+        data = self.rfile.read(length)
+        if not billboard.is_jpeg(data):
+            self._send_json({"error": "not_jpeg", "detail": "That isn't a photo this page can use."}, status=400); return
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
+        with _STATE_LOCK:
+            known = _ads_find("bookings", q.get("booking") or "") is not None
+        if not known:
+            self._send_json({"error": "not_found"}, status=404); return
+        photo = {"id": advertising.new_id("ph"), "bookingId": q["booking"], "at": round(time.time()),
+                 "by": user.get("display_name") or "", "caption": " ".join((q.get("caption") or "").split())[:160]}
+        path = ADS_PROOF_DIR / "photos" / f"{photo['id']}.jpg"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        except OSError as e:
+            print(f"[ads] couldn't save a photo: {e}", file=sys.stderr)
+            self._send_json({"error": "not_saved", "detail": "Couldn't save the photo. Try again."}, status=500); return
+        with _STATE_LOCK:
+            _ads["photos"].append(photo)
+        _ads_save()
+        self._send_json({"ok": True, "photos": self._ads_photos(q["booking"])})
+
     # ── Times Square billboard ─────────────────────────────────────
 
     def _billboard_base_url(self) -> str:
@@ -10723,6 +11413,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"error": "not_jpeg"}, status=400); return
         with _BILLBOARD_LOCK:
             _billboard_shot.update({"data": data, "at": time.time()})
+        _ads_billboard_seen(time.time(), data)
         self._send_json({"ok": True})
 
     def _serve_billboard_report(self, key: str) -> None:
@@ -10753,6 +11444,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             log_it = report["kind"] != "beat" or now - _billboard_last_logged_beat > _BILLBOARD_BEAT_LOG_EVERY_S
             if log_it and report["kind"] == "beat":
                 _billboard_last_logged_beat = now
+        _ads_billboard_seen(now)
         if log_it:
             print(billboard.log_line(report), file=sys.stderr)
         self._send_json({"ok": True, "kept": True})
@@ -11229,6 +11921,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Detection: a Drive file ID has no slashes after /media/ and
         # matches the alphanumeric/underscore/hyphen alphabet — see
         # drive_client.looks_like_drive_id.
+        m_loop = re.match(r"^/media/loop/([0-9a-f]{64})\.mp4$", self.path.split("?", 1)[0])
+        if m_loop and _COPY_MAP is not None:
+            sha = m_loop.group(1)
+            with _STATE_LOCK:
+                size = next((r["bytes"] for r in _ads["loops"].values() if r.get("sha256") == sha), 0)
+            self._serve_media_from_drive("loop", head_only,
+                                         copy_rec={"object": media_copies.object_name_for(sha), "bytes": size})
+            return
         if self.path.startswith("/media/"):
             seg = self.path[len("/media/"):].split("?", 1)[0].split("#", 1)[0].rstrip("/")
             if (
@@ -11331,7 +12031,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # Race with file deletion. Already sent headers, nothing else to do.
             pass
 
-    def _serve_media_from_drive(self, file_id: str, head_only: bool, via_bucket: bool = False) -> None:
+    def _serve_media_from_drive(self, file_id: str, head_only: bool, via_bucket: bool = False,
+                                copy_rec: dict | None = None) -> None:
         """Stream a Drive file out via /media/<file_id>.
 
         Storage plan step 2 (04/12/2026): when the screen-copies job has a copy
@@ -11341,6 +12042,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         answer is a 302 to the copy in the bucket instead, so the bytes don't
         pass through this server. If the bucket fails before anything is sent,
         it falls back to Drive.
+
+        `copy_rec` is for an advertising loop, which is only in the bucket.
 
         Forwards the client's Range header to Drive's alt=media endpoint
         and pipes the response back to the HTTP socket. The drive_client
@@ -11355,11 +12058,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         after a fresh scan). Falls back to a live API call only when
         the file isn't in the cached library.
         """
-        if drive_client is None:
+        bucket_only = copy_rec is not None
+        if drive_client is None and not bucket_only:
             self.send_error(500, "Drive client unavailable")
             return
 
-        copy_rec = _copy_for_drive_id(file_id)
+        copy_rec = copy_rec or _copy_for_drive_id(file_id)
         if copy_rec and via_bucket and media_copies.links_mode() == "public":
             self.send_response(302)
             self.send_header("Location", media_copies.public_url(copy_rec["object"]))
@@ -11535,7 +12239,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     self.send_header("Content-Type", ctype)
                     self.end_headers()
                     return
-                if not headers_sent and stream is not _from_drive:
+                if not headers_sent and stream is not _from_drive and not bucket_only:
                     # The bucket let us down before anything was sent: Drive
                     # still has the original.
                     print(f"[/media] screen copy failed for {file_id}: {type(e).__name__}; using Drive", file=sys.stderr)
@@ -11656,6 +12360,8 @@ def main() -> None:
         _COPY_MAP.start()
     # v0.2.26: starts and ends dated promotions on screen.
     threading.Thread(target=_promo_loop, daemon=True).start()
+    # Advertising: keeps booked screens on their loops.
+    threading.Thread(target=_ads_thread, daemon=True).start()
     # v0.2.27: checks Drive for new files every 10 minutes (was a daily
     # re-scan). Doesn't run on boot — the existing library.json is used.
     threading.Thread(target=library_sync_loop, daemon=True).start()

@@ -80,7 +80,7 @@ The server and the job reach Cloud Storage with their runtime service account, t
 
 ```powershell
 gcloud artifacts repositories create screens --project $P --location $R --repository-format docker
-gcloud builds triggers create github --project $P --name screen-copies-image --repo-owner Ben-Timan-Smartech --repo-name screens-app-v2 --branch-pattern '^main$' --build-config jobs/screen_copies/cloudbuild.yaml --included-files 'jobs/screen_copies/**,media_copies.py,video_recipe.py,video-recipe.json,drive_client.py,requirements.txt'
+gcloud builds triggers create github --project $P --name screen-copies-image --repo-owner Ben-Timan-Smartech --repo-name screens-app-v2 --branch-pattern '^main$' --build-config jobs/screen_copies/cloudbuild.yaml --included-files 'jobs/screen_copies/**,media_copies.py,video_recipe.py,video-recipe.json,stitched_loop.py,drive_client.py,requirements.txt'
 ```
 
 After the PR merges, the trigger builds `europe-west1-docker.pkg.dev/screens-app-v2/screens/screen-copies:<commit SHA>`. Check it with:
@@ -166,6 +166,16 @@ Switch one store at a time. Test one screen first, because some store networks o
 | Downloads | Move from the Cloud Run bill to the storage bill at a similar rate |
 
 In proxy mode with a London bucket, add about $0.02/GB for crossing regions. Cloud CDN is not needed while tablets keep their own copies.
+
+## Advertising loops
+
+The CMS also runs this job to stitch one advertising loop, by setting `AD_LOOP_SPEC` (see `loop_job.py` and `docs/advertising.md`). It then makes that loop and stops, without looking at Drive. The CMS starts it with its own service account, which needs to be allowed to run the job with overrides.
+
+After a change to this folder or `stitched_loop.py` is merged, point the job at the new image, or it carries on running the old one:
+
+```powershell
+gcloud run jobs update screen-copies --project $P --region $R --image "europe-west1-docker.pkg.dev/$P/screens/screen-copies:<SHA>"
+```
 
 ## Local trial (no cloud)
 

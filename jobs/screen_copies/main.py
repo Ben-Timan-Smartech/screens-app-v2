@@ -488,6 +488,10 @@ def _env_list(name: str) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if os.environ.get("AD_LOOP_SPEC"):      # the CMS wants an advertising loop instead
+        import loop_job
+        return loop_job.main(os.environ["AD_LOOP_SPEC"])
+
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--local-in", help="local folder of videos (one level of brand folders, or flat)")
     ap.add_argument("--local-out", help="write copies to this folder instead of the bucket")

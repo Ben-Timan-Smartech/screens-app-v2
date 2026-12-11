@@ -156,8 +156,9 @@ const Billboard = () => {
   const pad = vp.isCompact ? '12px 14px 32px' : '20px 24px 40px';
 
   return (
-    <AppShell current="billboard">
+    <AppShell current="advertising">
       <PageHeader
+        crumbs={[{ label: 'Advertising', href: '/advertising' }, { label: 'Billboard' }]}
         title={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>Billboard <BetaTag /></span>}
         subtitle="Times Square. SEDNA Creator plays a page from here, so changes don't need the remote desktop."
         actions={<Button variant="secondary" size="sm" icon={<Icon.refresh size={12} />} onClick={load}>Refresh</Button>}
