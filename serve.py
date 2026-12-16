@@ -5358,6 +5358,42 @@ _SYNC_REPORT_INTS = ("anchorMs", "itemIndex", "positionMs", "driftMs", "offsetMs
 _SYNC_REPORT_STRS = ("group", "itemId", "state", "measure")
 
 
+_NETWORK_TYPES = {"WIRED", "WIRELESS", "CELLULAR", "OFFLINE", "UNKNOWN"}
+
+
+def _clean_network_report(raw) -> dict | None:
+    """v0.2.28: a player's connection report from its heartbeat, kept only if
+    it has the expected shape: {"type", "rssiDbm", "freqMhz", "linkMbps"}.
+    Numbers out of any real range become None. Returns None (no change) for
+    anything else, so a bad report never wipes a good one."""
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("type") or "").upper()
+    if kind not in _NETWORK_TYPES:
+        return None
+
+    def _int_in(v, lo, hi):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        n = int(v)
+        return n if lo <= n <= hi else None
+
+    return {
+        "type": kind,
+        "rssiDbm": _int_in(raw.get("rssiDbm"), -127, 0),
+        "freqMhz": _int_in(raw.get("freqMhz"), 2000, 8000),
+        "linkMbps": _int_in(raw.get("linkMbps"), 1, 10000),
+    }
+
+
+def _clean_heartbeat_sec(raw) -> int | None:
+    """v0.2.28: how often the player says it heartbeats, 5 to 600 seconds."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    n = int(raw)
+    return n if 5 <= n <= 600 else None
+
+
 def _clean_sync_report(raw) -> dict | None:
     """Keep only the known, sane fields of a player's sync report."""
     if not isinstance(raw, dict):
@@ -8926,10 +8962,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     # A PC running tm:rw Screens for Windows (web player
                     # 1.3.2+): app version, Windows edition, graphics, uptime.
                     "windows",
+                    # v0.2.28: the screen's connection (wired or Wi-Fi, signal,
+                    # band, link speed) and how often it heartbeats.
+                    "network", "heartbeatSec",
                 ):
                     val = body.get(key)
                     if key == "windows":
                         val = _clean_windows_report(val)
+                    if key == "network":
+                        val = _clean_network_report(val)
+                    if key == "heartbeatSec":
+                        val = _clean_heartbeat_sec(val)
                     if val is None:
                         continue
                     if key in ("screenOn", "keyguardLocked", "awakeHeld"):

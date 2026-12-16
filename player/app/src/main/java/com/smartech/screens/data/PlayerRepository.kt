@@ -2399,7 +2399,20 @@ class PlayerRepository(
             store.locTable.first(),
             store.locScreenCode.first(),
         ).joinToString(" · ")
-        val cachedIds = cache.cachedIds().joinToString(",") { "\"$it\"" }
+        // Sorted so an unchanged cache gives the same string (see below).
+        val cachedIds = cache.cachedIds().sorted().joinToString(",") { "\"$it\"" }
+        // v0.2.28: the cached-video list can run to hundreds of ids, and it
+        // rarely changes. Send it when it changes, and in full every
+        // [CACHED_IDS_RESEND_MS] in case the server lost it. Left out, the
+        // server keeps the last list it had (missing keys mean "no change").
+        val nowMs = SystemClock.elapsedRealtime()
+        val sendCachedIds = cachedIds != lastSentCachedIds ||
+            nowMs - lastSentCachedIdsAtMs >= CACHED_IDS_RESEND_MS
+        val cachedIdsField = if (sendCachedIds) "\"cachedVideoIds\": [$cachedIds]," else ""
+        // v0.2.28: signal, band and link speed on every heartbeat.
+        val link = com.smartech.screens.util.NetworkDiagnostics.quickLink(appContext)
+        val networkJson = """{"type": ${q(link.type.name)}, "rssiDbm": ${link.rssiDbm ?: "null"}, """ +
+            """"freqMhz": ${link.freqMhz ?: "null"}, "linkMbps": ${link.linkMbps ?: "null"}}"""
         val tier = if (info.ramMb >= 3000) "1080p" else "720p"
         // Enumerate supported HDMI modes so the CMS resolution picker
         // has something to render. Returns [] on devices where the
@@ -2437,7 +2450,9 @@ class PlayerRepository(
               "appFlavor": ${q(com.smartech.screens.BuildConfig.FLAVOR)},
               "cacheBytes": ${cache.totalBytes()},
               "freeStorageBytes": ${cache.usableSpace()},
-              "cachedVideoIds": [${cachedIds}],
+              $cachedIdsField
+              "network": $networkJson,
+              "heartbeatSec": ${heartbeatIntervalMs() / 1000},
               "supportedModes": [${supportedModesJson}],
               "activeDisplayMode": ${activeModeId},
               "androidVersion": ${q(android.os.Build.VERSION.RELEASE ?: "")},
@@ -2464,7 +2479,13 @@ class PlayerRepository(
                 .post(body.toRequestBody("application/json".toMediaType()))
                 .build()
             httpClient.newCall(req).execute().use { r ->
-                if (r.isSuccessful) onHeartbeatReply(r.body?.string().orEmpty())
+                if (r.isSuccessful) {
+                    if (sendCachedIds) {
+                        lastSentCachedIds = cachedIds
+                        lastSentCachedIdsAtMs = nowMs
+                    }
+                    onHeartbeatReply(r.body?.string().orEmpty())
+                }
             }
         }.onFailure { LogBuffer.throttledW(TAG, "heartbeat-fail", "Heartbeat failed: ${it.message}") }
     }
@@ -2806,12 +2827,28 @@ class PlayerRepository(
                         runCatching { shipRecentWarningsIfPending(deviceId) }
                     }
                 }
-                delay(HEARTBEAT_INTERVAL_MS)
+                delay(heartbeatIntervalMs())
             }
         }
     }
 
     private val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** v0.2.28: the cached-video list last sent and when (see sendHeartbeat). */
+    @Volatile private var lastSentCachedIds: String? = null
+    @Volatile private var lastSentCachedIdsAtMs = 0L
+
+    /**
+     * v0.2.28: how often to heartbeat. 10 s for a screen in a sync group (its
+     * coordinated starts arrive on the heartbeat reply) or in Fast mode (the
+     * CMS shows it offline after 30 s); 30 s for everything else, which cuts
+     * each screen's check-ins by two thirds. The CMS's offline window for
+     * Normal (150 s) and Slow (750 s) screens still covers several missed
+     * beats. Playlist changes still arrive on the next heartbeat reply.
+     */
+    private fun heartbeatIntervalMs(): Long =
+        if (_syncGroup.value != null || _pollMode.value == PollMode.FAST) HEARTBEAT_INTERVAL_MS
+        else HEARTBEAT_INTERVAL_RELAXED_MS
 
     // ── v0.2.18: upcoming-event preload ──────────────────────────────────
 
@@ -2968,9 +3005,13 @@ class PlayerRepository(
 
         /** Heartbeat fires on its own coroutine independent of the
          *  playlist-refresh loop, so the CMS can see the screen as
-         *  online even mid-download. 10 s is well under the server's
-         *  15 s "online" window. */
+         *  online even mid-download. 10 s keeps a Fast-mode screen well
+         *  inside the server's 30 s online window; see [heartbeatIntervalMs]. */
         private const val HEARTBEAT_INTERVAL_MS = 10_000L
+        /** v0.2.28: heartbeat for screens not in a sync group or Fast mode. */
+        private const val HEARTBEAT_INTERVAL_RELAXED_MS = 30_000L
+        /** v0.2.28: resend the full cached-video list at least this often. */
+        private const val CACHED_IDS_RESEND_MS = 5 * 60_000L
         /** A coordinated start is applied this long before it happens. */
         private const val START_WINDOW_MS = 1_500L
 
