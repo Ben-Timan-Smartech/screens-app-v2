@@ -653,6 +653,12 @@ class PlayerRepository(
         val prices: Prices? = null,
         val packshotUrl: String? = null,
         val brandLogoUrl: String? = null,
+        /** v0.2.29: the products a family video stands for. The server has
+         *  sent these since v0.2.8, but they were dropped here, so a family
+         *  card never cycled; see [VideoItem.products]. */
+        val products: List<ProductCard>? = null,
+        /** v0.2.29: see [VideoItem.promo]. */
+        val promo: Promo? = null,
     )
 
     /** Latest mix-splash flag from the server. Observable so the staff UI can
@@ -2914,6 +2920,8 @@ class PlayerRepository(
             prices = prices,
             packshotUrl = packshotUrl,
             brandLogoUrl = brandLogoUrl,
+            products = products,
+            promo = promo,
         )
     }
 

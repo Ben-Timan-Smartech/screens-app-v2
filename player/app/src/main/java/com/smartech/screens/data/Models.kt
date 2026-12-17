@@ -69,6 +69,26 @@ data class VideoItem(
      *  through them. Null / <2 entries → the card shows this item's own single
      *  product (the fields above) exactly as before. */
     val products: List<ProductCard>? = null,
+    /** v0.2.29: a dated offer on this product, sent only while it's on in
+     *  this screen's city. The card draws it as a Sage price band. */
+    val promo: Promo? = null,
+)
+
+/** v0.2.29: a dated promotion on the product card. [price] is already in
+ *  [Prices] under [currency]; [was] is the genuine earlier price the server
+ *  checked (Square's catalogue price, or one a manager confirmed in the CMS).
+ *  [product] is the plain product name: [VideoItem.product] carries the
+ *  "Sale · Was $X" line older players show instead. [end] is the last day,
+ *  YYYY-MM-DD in the store's city. All optional. */
+@Serializable
+data class Promo(
+    val name: String? = null,
+    val currency: String? = null,
+    val price: Double? = null,
+    val was: Double? = null,
+    val end: String? = null,
+    val product: String? = null,
+    val savePct: Int? = null,
 )
 
 /** Region-keyed prices for the product-info card. Every field optional;
@@ -95,6 +115,8 @@ data class ProductCard(
     val description: String? = null,
     val descriptionLong: String? = null,
     val packshotUrl: String? = null,
+    /** v0.2.29: see [VideoItem.promo]. */
+    val promo: Promo? = null,
 )
 
 /** Response of GET /device/playlist. Server resolves schedules before returning. */
