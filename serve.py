@@ -3797,14 +3797,16 @@ def _price_sheet(path: str) -> dict:
     v = _library_video_by_path(src) or {}
     names = [p.get("product") for p in v.get("products") or [] if (p.get("product") or "").strip()]
     single = len(names) < 2
-    rows = ([{"product": None, "name": v.get("productLine") or v.get("title"), "index": v.get("prices") or {}}]
+    rows = ([{"product": None, "name": v.get("productLine") or v.get("title"), "index": v.get("prices") or {},
+              "sku": v.get("sku")}]
             if single else
-            [{"product": p["product"], "name": p["product"], "index": p.get("prices") or {}}
+            [{"product": p["product"], "name": p["product"], "index": p.get("prices") or {}, "sku": p.get("sku")}
              for p in v["products"] if (p.get("product") or "").strip()])
     skus = {str(s).strip().lower() for s in [v.get("sku")] + [p.get("sku") for p in v.get("products") or []] if s}
     promos = sorted(
-        ({**{k: e.get(k) for k in ("sku", "name", "city", "currency", "start", "end", "price", "was")},
-          "active": _promo_active(e)}
+        ({**{k: e.get(k) for k in ("id", "source", "by", "sku", "name", "city", "currency", "start", "end",
+                                   "price", "was")},
+          "active": _promo_active(e), "removable": e.get("source") != _SQUARE_SOURCE}
          for e in _promotions.get("entries") or []
          if e["sku"].strip().lower() in skus and e["end"] >= _city_today(e["city"])),
         key=lambda e: (e["start"], e["sku"]))
@@ -3855,6 +3857,17 @@ _CITY_ZONES = {"TOR": "America/Toronto", "NYC": "America/New_York",
 # plain "$" in Toronto and New York, so the "Was" line matches the price below.
 _CUR_SYMBOL = {"cad": "$", "usd": "$", "gbp": "£", "eur": "€", "berlinEur": "€", "romeEur": "€"}
 _PROMO_INDEX: dict = {"v": None, "by": {}}
+# The one price each city's screens read (the player's resolveRegionPrice). A
+# Berlin promotion priced in "eur" would never show on a Berlin screen.
+_CITY_CURRENCY = {"TOR": "cad", "NYC": "usd", "LDN": "gbp", "BER": "berlinEur", "ROM": "romeEur"}
+# Where promotions come from: New York's Square till (through the tm:rw index,
+# refreshed hourly), the CMS's own form, or a sheet loaded by POST /api/promotions.
+_SQUARE_SOURCE = "Square (New York)"
+_CMS_SOURCE = "CMS"
+# Today's players show a promotion as a line above the product name. The card's
+# first line holds about 26 characters on a 1080p landscape screen; a longer
+# line wraps and pushes the product name off the card.
+_NAME_LINE_MAX = 26
 
 
 def _last_sunday(y: int, m: int) -> int:
@@ -3909,7 +3922,9 @@ def _promo_for(sku: str | None, city: str | None, now: float | None = None) -> d
             by.setdefault((e["city"], e["sku"].strip().lower()), []).append(e)
         _PROMO_INDEX.update({"v": _promotions.get("v"), "by": by})
     live = [e for e in _PROMO_INDEX["by"].get((city, str(sku).strip().lower()), []) if _promo_active(e, now)]
-    return max(live, key=lambda e: e["start"]) if live else None
+    # Two at once: the later-starting one, and of two starting together the
+    # lower price (what the till charges when two Square rules match).
+    return max(live, key=lambda e: (e["start"], -e["price"])) if live else None
 
 
 def _money(cur: str, n: float) -> str:
@@ -3918,10 +3933,41 @@ def _money(cur: str, n: float) -> str:
 
 
 def _promo_name_line(e: dict, name: str | None) -> str:
-    head = e.get("name") or "Offer"
+    """The line today's players show above the product name. Kept short enough
+    for one line ("Black Friday · Was $319.99"); a longer offer name becomes
+    "Sale", so the product name stays on the card."""
+    label = e.get("name") or "Offer"
     if e.get("was"):
-        head += f" · Was {_money(e['currency'], e['was'])}"
+        was = f"Was {_money(e['currency'], e['was'])}"
+        head = f"{label} · {was}"
+        if len(head) > _NAME_LINE_MAX:
+            head = f"Sale · {was}"
+    else:
+        head = label if len(label) <= _NAME_LINE_MAX else "Sale"
     return f"{head}\n{name}" if name else head
+
+
+def _save_pct(e: dict) -> int | None:
+    """How much a promotion takes off, in whole percent, rounded down so the
+    card never claims more than the saving."""
+    was, price = e.get("was"), e.get("price")
+    if not was or not price or was <= price:
+        return None
+    pct = int((was - price) / was * 100 + 1e-6)
+    return pct if pct >= 1 else None
+
+
+def _promo_payload(e: dict, name: str | None) -> dict:
+    """What a player that draws promotions itself (v0.2.29+) reads: the offer,
+    its price, the genuine earlier price, the saving and the last day, plus the
+    plain product name, because `product` carries today's players' text line.
+    Older players ignore it."""
+    out = {k: e.get(k) for k in ("name", "currency", "price", "was", "end")}
+    out["product"] = name
+    pct = _save_pct(e)
+    if pct:
+        out["savePct"] = pct
+    return out
 
 
 def _with_promos(card: dict, sku: str | None, city: str | None, title: str | None = None,
@@ -3931,12 +3977,11 @@ def _with_promos(card: dict, sku: str | None, city: str | None, title: str | Non
     out = card
     e = _promo_for(sku, city, now)
     if e:
+        name = card.get("product") or title
         out = {**card,
                "prices": {**(card.get("prices") or {}), e["currency"]: e["price"]},
-               "product": _promo_name_line(e, card.get("product") or title),
-               # For a player that can strike the old price through; today's
-               # players ignore it.
-               "promo": {k: e.get(k) for k in ("name", "currency", "price", "was", "end")}}
+               "product": _promo_name_line(e, name),
+               "promo": _promo_payload(e, name)}
     if card.get("products"):
         prods, hit = [], False
         for p in card["products"]:
@@ -3944,15 +3989,17 @@ def _with_promos(card: dict, sku: str | None, city: str | None, title: str | Non
             if pe:
                 hit = True
                 p = {**p, "prices": {**(p.get("prices") or {}), pe["currency"]: pe["price"]},
-                     "product": _promo_name_line(pe, p.get("product"))}
+                     "product": _promo_name_line(pe, p.get("product")),
+                     "promo": _promo_payload(pe, p.get("product"))}
             prods.append(p)
         if hit:
             out = {**out, "products": prods}
     return out
 
 
-def _clean_promotion(raw: dict, source: str) -> dict:
-    """One promotion from the CMS / an import, or ValueError."""
+def _clean_promotion(raw: dict, source: str, by: str | None = None) -> dict:
+    """One promotion from the CMS / an import, or ValueError. `by` is who
+    confirmed the "was" price, for one added in the CMS."""
     import datetime as _dt
     if not isinstance(raw, dict):
         raise ValueError("each promotion must be an object")
@@ -3962,9 +4009,15 @@ def _clean_promotion(raw: dict, source: str) -> dict:
     city = str(raw.get("city") or "").strip().upper()
     if city not in _CITY_ZONES:
         raise ValueError(f"{sku}: unknown city {city!r}")
-    currency = str(raw.get("currency") or "").strip()
+    # The city's own price, which is the only one its screens read. "eur" for
+    # Berlin or Rome means that city's euro price.
+    currency = str(raw.get("currency") or "").strip() or _CITY_CURRENCY[city]
+    if currency == "eur" and city in ("BER", "ROM"):
+        currency = _CITY_CURRENCY[city]
     if currency not in _PRICE_KEYS:
         raise ValueError(f"{sku}: unknown currency {currency!r}")
+    if currency != _CITY_CURRENCY[city]:
+        raise ValueError(f"{sku}: {city} screens show {_CITY_CURRENCY[city]} prices, not {currency}")
     try:
         start = _dt.date.fromisoformat(str(raw.get("start"))[:10]).isoformat()
         end = _dt.date.fromisoformat(str(raw.get("end"))[:10]).isoformat()
@@ -3978,8 +4031,104 @@ def _clean_promotion(raw: dict, source: str) -> dict:
     was = _clean_prices({currency: raw.get("was")}).get(currency) if raw.get("was") not in (None, "") else None
     name = str(raw.get("name") or "Offer").strip()[:40] or "Offer"
     pid = f"{source}|{city}|{sku}|{start}|{end}|{name}".lower()
-    return {"id": pid, "source": source, "sku": sku, "name": name, "city": city, "currency": currency,
-            "start": start, "end": end, "price": price, "was": was if was and was > price else None}
+    out = {"id": pid, "source": source, "sku": sku, "name": name, "city": city, "currency": currency,
+           "start": start, "end": end, "price": price, "was": was if was and was > price else None}
+    if by:
+        out["by"] = str(by)[:80]
+    return out
+
+
+def _replace_promotions(source: str, new: dict) -> tuple[int, int, list[str], str]:
+    """Put `new` ({id: promotion}) in place of every promotion from `source`.
+    Refreshes the screens whose price changes right now. Returns (saved, on
+    now, screens refreshed, the file's new text). Caller holds _STATE_LOCK and
+    writes the text."""
+    old = [e for e in _promotions.get("entries") or [] if e.get("source") == source]
+    keep = [e for e in _promotions.get("entries") or [] if e.get("source") != source]
+    before = {e["id"]: e for e in old}
+    touched = [e for e in old if e["id"] not in new or new[e["id"]] != e] + \
+              [e for e in new.values() if before.get(e["id"]) != e]
+    keys = {(e["city"], e["sku"].strip().lower()) for e in touched if _promo_active(e)}
+    _promotions["entries"] = keep + sorted(new.values(), key=lambda e: (e["start"], e["sku"]))
+    _promotions["v"] = time.time()
+    _promotions["lastActive"] = sorted(e["id"] for e in _promotions["entries"] if _promo_active(e))
+    screens = _push_promo_change(keys)
+    live = sum(1 for e in new.values() if _promo_active(e))
+    return len(new), live, screens, json.dumps(_promotions, indent=2)
+
+
+# Square names a promotion for the till ("HOVERAIR - X1 PRO RETAIL COMBO -
+# Christmas Promo", "PS5 GHOST OF YOTEI - Peak Gifting Promo"). Shoppers see a
+# short label taken from it, or "Offer".
+_OFFER_LABELS = (("black friday", "Black Friday"), ("cyber", "Cyber Monday"),
+                 ("christmas", "Christmas offer"), ("xmas", "Christmas offer"),
+                 ("holiday", "Holiday offer"), ("gift", "Gift offer"),
+                 ("new year", "New Year offer"), ("boxing", "Boxing Day"),
+                 ("clearance", "Clearance"), ("summer", "Summer offer"),
+                 ("spring", "Spring offer"), ("easter", "Easter offer"))
+
+
+def _offer_label(name: str | None) -> str:
+    low = str(name or "").lower()
+    for word, label in _OFFER_LABELS:
+        if word in low:
+            return label
+    return "Offer"
+
+
+def _square_promotions(rows) -> dict:
+    """Promotions ({id: promotion}) from the index's list of New York's Square
+    pricing rules. The "was" price is Square's own catalogue price, which the
+    till charges outside the promotion. A rule with no dates is left out: a
+    "was" price needs a time when the product sold at it."""
+    out: dict = {}
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict) or not r.get("start") or not r.get("end"):
+            continue
+        try:
+            e = _clean_promotion({"sku": r.get("sku"), "city": "NYC", "currency": "usd",
+                                  "name": _offer_label(r.get("name")),
+                                  "start": r.get("start"), "end": r.get("end"),
+                                  "price": r.get("promoPrice"), "was": r.get("price")}, _SQUARE_SOURCE)
+        except ValueError:
+            continue
+        if not e["was"]:
+            continue                      # no saving to show
+        # Two rules on one product with the same dates and label: the lower price.
+        if e["id"] not in out or e["price"] < out[e["id"]]["price"]:
+            out[e["id"]] = e
+    return out
+
+
+def _square_promo_sync() -> str:
+    """Fetch New York's Square promotions from the index and put them in place
+    of the last lot. Network outside the lock; the file is written only when
+    something changed. Returns what happened, for the log."""
+    key = ((_secrets.get("brandApiKey") or {}).get("value") or "").strip()
+    if not key:
+        return "no index key"
+    try:
+        data = _tmrw_get("/promotions?store=nyc", key, timeout=20)
+    except _TmrwLimited:
+        return "index busy"
+    except Exception as e:                  # index down: keep the last lot
+        return f"index unreachable ({type(e).__name__})"
+    if data is None:
+        return "index has no /promotions yet"
+    rows = data.get("promotions") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return "unexpected answer"
+    new = _square_promotions(rows)
+    with _STATE_LOCK:
+        old = {e["id"]: e for e in _promotions.get("entries") or [] if e.get("source") == _SQUARE_SOURCE}
+        if old == new:
+            return "no change"
+        saved, live, screens, text = _replace_promotions(_SQUARE_SOURCE, new)
+    _atomic_write_text(PROMOTIONS_JSON, text)
+    _log_activity(kind="settings", icon="edit",
+                  text=f"Square promotions for New York: {saved} saved, {live} on now"
+                       + (f", on {', '.join(screens)}" if screens else ""))
+    return f"{saved} saved, {live} on now"
 
 
 def _item_skus(item: dict) -> set:
@@ -4438,21 +4587,83 @@ def _ads_payload(user: dict) -> dict:
         }
 
 
+# v0.2.29: a price that changes in the index (iVend or Square, synced hourly)
+# reaches the screens showing it. Players only re-read a playlist whose
+# revision changed, so without this a screen kept the old price until its
+# playlist next changed: a sale price could stay up after the sale. Compares
+# the index's own prices (not typed ones, which refresh screens themselves)
+# each time the library changes. A price that disappears refreshes nothing: a
+# blank from the index is more often a hiccup than a change.
+_PRICE_WATCH: dict = {"etag": None, "prints": None}
+# More videos than this changing at once looks like a glitch in the index, not
+# a repricing; refreshing every card screen at once would restart their loops
+# in trading hours. Logged, and those screens take it at their next change.
+_PRICE_WATCH_MAX = 200
+
+
+def _index_price_prints(data: dict) -> dict:
+    out = {}
+    for v in data.get("videos") or []:
+        path = _media_path(v.get("mediaUrl"))
+        if not path:
+            continue
+        prods = [[p.get("product"), p.get("prices")] for p in v.get("products") or [] if p.get("prices")]
+        if v.get("prices") or prods:
+            out[path] = json.dumps([v.get("prices"), prods], sort_keys=True, default=str)
+    return out
+
+
+def _price_watch_tick() -> list[str]:
+    """Refresh the card screens showing a video whose index price changed since
+    the last look. Returns their names. Caller holds _STATE_LOCK."""
+    data, etag = _library_with_logos()
+    if etag == _PRICE_WATCH["etag"]:
+        return []
+    prints = _index_price_prints(data)
+    old = _PRICE_WATCH["prints"]
+    _PRICE_WATCH.update({"etag": etag, "prints": prints})
+    if old is None:                               # first look since a restart
+        return []
+    changed = [path for path, f in prints.items() if old.get(path) != f]
+    if len(changed) > _PRICE_WATCH_MAX:
+        print(f"[prices] {len(changed)} index prices changed at once; not refreshing screens", file=sys.stderr)
+        return []
+    names: set = set()
+    for path in changed:
+        names.update(_push_price_change(path))
+    return sorted(names)
+
+
 def _promo_loop() -> None:
-    """Background daemon: once a minute, start and end promotions on screen."""
+    """Background daemon: once a minute, start and end promotions on screen and
+    pass on index price changes; once an hour, fetch New York's Square
+    promotions."""
+    next_square = time.monotonic() + 120
     while True:
         time.sleep(60)
         try:
             with _STATE_LOCK:
                 changed, screens = _promo_tick()
                 text = json.dumps(_promotions, indent=2) if changed else None
+                priced = _price_watch_tick()
             if text is not None:
                 _atomic_write_text(PROMOTIONS_JSON, text)
                 if screens:
                     _log_activity(kind="settings", icon="edit",
                                   text=f"Promotion prices changed on {', '.join(screens)}")
+            if priced:
+                _log_activity(kind="settings", icon="edit",
+                              text=f"Index prices changed on {', '.join(priced)}")
         except Exception as e:
             print(f"[promotions] check failed: {e}", file=sys.stderr)
+        if time.monotonic() >= next_square:
+            next_square = time.monotonic() + 3600
+            try:
+                msg = _square_promo_sync()
+                if msg != "no change":
+                    print(f"[promotions] Square: {msg}", file=sys.stderr)
+            except Exception as e:
+                print(f"[promotions] Square sync failed: {e}", file=sys.stderr)
 
 
 def _product_card_for(item: dict, city: str | None = None, now: float | None = None) -> dict | None:
@@ -9132,6 +9343,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if not source:
                 self._send_json({"error": "bad_source", "detail": "Name the promotions sheet (source)."}, status=400)
                 return
+            if source in (_SQUARE_SOURCE, _CMS_SOURCE):
+                self._send_json({"error": "bad_source",
+                                 "detail": f"'{source}' promotions can't be loaded as a sheet."}, status=400)
+                return
             raw = body.get("promotions")
             if not isinstance(raw, list) or len(raw) > 5000:
                 self._send_json({"error": "bad_promotions", "detail": "promotions must be a list"}, status=400)
@@ -9145,18 +9360,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"error": "bad_promotion", "detail": str(e)}, status=400)
                 return
             with _STATE_LOCK:
-                old = [e for e in _promotions.get("entries") or [] if e.get("source") == source]
-                keep = [e for e in _promotions.get("entries") or [] if e.get("source") != source]
-                before = {e["id"]: e for e in old}
-                touched = [e for e in old if e["id"] not in new or new[e["id"]] != e] + \
-                          [e for e in new.values() if before.get(e["id"]) != e]
-                keys = {(e["city"], e["sku"].strip().lower()) for e in touched if _promo_active(e)}
-                _promotions["entries"] = keep + sorted(new.values(), key=lambda e: (e["start"], e["sku"]))
-                _promotions["v"] = time.time()
-                _promotions["lastActive"] = sorted(e["id"] for e in _promotions["entries"] if _promo_active(e))
-                screens = _push_promo_change(keys)
-                live = sum(1 for e in new.values() if _promo_active(e))
-                text = json.dumps(_promotions, indent=2)
+                saved, live, screens, text = _replace_promotions(source, new)
             _atomic_write_text(PROMOTIONS_JSON, text)
             _log_activity(
                 kind="settings", icon="edit", who=actor.get("display_name"),
@@ -9165,6 +9369,77 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                      else f"Promotions '{source}' removed",
             )
             self._send_json({"ok": True, "saved": len(new), "liveNow": live, "screens": screens})
+            return
+
+        # v0.2.29: POST /api/promotions/add { mediaUrl, sku, city, name, start,
+        # end, price, was, wasConfirmed } adds one promotion from a video's
+        # price box. A "was" price shows crossed out on the card, so whoever
+        # adds one confirms it's the price the store charged before the offer
+        # (a made-up one is against the law in the UK and elsewhere); the CMS
+        # keeps their name with it. The same product, city, dates and name
+        # again replaces the first.
+        if path == "/api/promotions/add":
+            actor = self._require_perm("prices.edit")
+            if actor is None:
+                return
+            mpath = _media_path(body.get("mediaUrl"))
+            if body.get("was") not in (None, "") and body.get("wasConfirmed") is not True:
+                self._send_json({"error": "was_unconfirmed",
+                                 "detail": "Tick to confirm the store charged the was price before the offer."},
+                                status=400)
+                return
+            try:
+                e = _clean_promotion({k: body.get(k) for k in
+                                      ("sku", "city", "currency", "name", "start", "end", "price", "was")},
+                                     _CMS_SOURCE, by=actor.get("display_name") if body.get("was") else None)
+            except ValueError as err:
+                self._send_json({"error": "bad_promotion", "detail": str(err)}, status=400)
+                return
+            if body.get("was") not in (None, "") and not e["was"]:
+                self._send_json({"error": "bad_promotion",
+                                 "detail": "The was price must be more than the offer price."}, status=400)
+                return
+            with _STATE_LOCK:
+                mine = {x["id"]: x for x in _promotions.get("entries") or [] if x.get("source") == _CMS_SOURCE}
+                mine[e["id"]] = e
+                saved, live, screens, text = _replace_promotions(_CMS_SOURCE, mine)
+                sheet = _price_sheet(mpath) if mpath else None
+            _atomic_write_text(PROMOTIONS_JSON, text)
+            _log_activity(kind="settings", icon="edit", who=actor.get("display_name"),
+                          text=f"Promotion '{e['name']}' for {e['sku']} in {e['city']}, {e['start']} to {e['end']}"
+                               + (f", on {', '.join(screens)}" if screens else ""))
+            self._send_json({"ok": True, "promotion": e, "on": _promo_active(e), "screens": screens,
+                             "sheet": sheet})
+            return
+
+        # v0.2.29: POST /api/promotions/remove { id, mediaUrl } takes one
+        # promotion off. New York's Square ones come back with the next sync,
+        # so they're changed in Square instead.
+        if path == "/api/promotions/remove":
+            actor = self._require_perm("prices.edit")
+            if actor is None:
+                return
+            pid = str(body.get("id") or "")
+            mpath = _media_path(body.get("mediaUrl"))
+            with _STATE_LOCK:
+                hit = next((x for x in _promotions.get("entries") or [] if x["id"] == pid), None)
+                if hit is None:
+                    self._send_json({"error": "not_found", "detail": "That promotion has gone already."},
+                                    status=404)
+                    return
+                if hit.get("source") == _SQUARE_SOURCE:
+                    self._send_json({"error": "from_square",
+                                     "detail": "This promotion comes from Square. Change it there."}, status=400)
+                    return
+                rest = {x["id"]: x for x in _promotions.get("entries") or []
+                        if x.get("source") == hit.get("source") and x["id"] != pid}
+                _, _, screens, text = _replace_promotions(hit.get("source"), rest)
+                sheet = _price_sheet(mpath) if mpath else None
+            _atomic_write_text(PROMOTIONS_JSON, text)
+            _log_activity(kind="settings", icon="edit", who=actor.get("display_name"),
+                          text=f"Promotion '{hit['name']}' for {hit['sku']} in {hit['city']} removed"
+                               + (f", on {', '.join(screens)}" if screens else ""))
+            self._send_json({"ok": True, "screens": screens, "sheet": sheet})
             return
 
         # v0.2.26: POST /api/library/prices

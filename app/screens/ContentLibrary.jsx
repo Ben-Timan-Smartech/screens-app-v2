@@ -769,6 +769,37 @@ const linkVideoCard = async (mediaUrl, from) => {
   return data;
 };
 
+// v0.2.29: add or remove one promotion from a video's price box. A promotion
+// counts in the city picked above the prices.
+const PROMO_CITY = { cad: 'TOR', gbp: 'LDN', usd: 'NYC', berlinEur: 'BER', romeEur: 'ROM' };
+const PROMO_SYMBOL = { cad: 'CA$', usd: 'US$', gbp: '£', eur: '€', berlinEur: '€', romeEur: '€' };
+const promoMoney = (cur, n) => `${PROMO_SYMBOL[cur] || ''}${Number(n) % 1 === 0 ? Number(n) : Number(n).toFixed(2)}`;
+const promoDay = (d) => new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+const EMPTY_PROMO = { row: null, name: '', start: '', end: '', price: '', was: '', wasConfirmed: false };
+
+const postPromotion = async (path, body) => {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `save failed (${res.status})`);
+  return data;
+};
+
+const promoBox = {
+  width: '100%', height: 30, padding: '0 8px', fontSize: 12, borderRadius: 4,
+  background: 'var(--ink-10)', border: 'var(--border)', color: 'var(--ink-1)', colorScheme: 'inherit',
+};
+
+const PromoField = ({ label, children, style }) => (
+  <label style={{ display: 'block', minWidth: 0, ...style }}>
+    <div style={{ fontSize: 11, color: 'var(--ink-3)', marginBottom: 3 }}>{label}</div>
+    {children}
+  </label>
+);
+
 // rowKey '' is the video's own price; anything else is a product's name.
 const priceDraftFromSheet = (sheet) => {
   const d = {};
@@ -790,6 +821,7 @@ const PriceEditor = ({ mediaUrl, brand }) => {
   const [draft, setDraft] = React.useState({});
   const [saving, setSaving] = React.useState(false);
   const [linkTo, setLinkTo] = React.useState('');
+  const [promo, setPromo] = React.useState(null);     // the add form, open when set
   // Library videos this one could take its card from: the same brand's, or
   // every one if the brand has none.
   const cardChoices = React.useMemo(() => {
@@ -860,6 +892,59 @@ const PriceEditor = ({ mediaUrl, brand }) => {
       );
     } catch (e) {
       showToast(`Couldn't save the price: ${e.message}`, 'err');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Products a promotion can be for: the ones with a SKU in the index.
+  const skuRows = (sheet?.rows || []).filter((r) => r.sku);
+  const city = PROMO_CITY[cur];
+  const cityLabel = (PRICE_CURRENCIES.find((c) => c.key === cur) || {}).label || '';
+  const promoProblem = (() => {
+    if (!promo) return null;
+    if (!promo.start || !promo.end) return 'Pick the first and last day.';
+    if (promo.end < promo.start) return 'The last day is before the first.';
+    if (!(Number(promo.price) > 0)) return 'Type the offer price.';
+    if (promo.was !== '' && !(Number(promo.was) > Number(promo.price))) return 'The was price must be more than the offer price.';
+    if (promo.was !== '' && !promo.wasConfirmed) return 'Tick the box to confirm the was price.';
+    return null;
+  })();
+
+  const savePromo = async () => {
+    const row = skuRows.find((r) => r.product === promo.row) || skuRows[0];
+    setSaving(true);
+    try {
+      const res = await postPromotion('/api/promotions/add', {
+        mediaUrl, sku: row.sku, city, currency: cur,
+        name: promo.name.trim() || 'Offer', start: promo.start, end: promo.end,
+        price: promo.price, was: promo.was, wasConfirmed: promo.wasConfirmed,
+      });
+      if (res.sheet) setSheet(res.sheet);
+      setPromo(null);
+      const screens = res.screens || [];
+      showToast(
+        !res.on ? `Promotion saved. It starts on ${promoDay(promo.start)}`
+          : screens.length ? `Promotion on now. ${screens.join(', ')} will show it at ${screens.length === 1 ? 'its' : 'their'} next check-in`
+          : "Promotion on now. No screen in that city is showing this product's card",
+        'ok',
+      );
+    } catch (e) {
+      showToast(`Couldn't save the promotion: ${e.message}`, 'err');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removePromo = async (p) => {
+    if (!window.confirm(`Remove "${p.name}" (${p.city})? Screens go back to the normal price.`)) return;
+    setSaving(true);
+    try {
+      const res = await postPromotion('/api/promotions/remove', { id: p.id, mediaUrl });
+      if (res.sheet) setSheet(res.sheet);
+      showToast('Promotion removed.', 'ok');
+    } catch (e) {
+      showToast(`Couldn't remove the promotion: ${e.message}`, 'err');
     } finally {
       setSaving(false);
     }
@@ -958,21 +1043,92 @@ const PriceEditor = ({ mediaUrl, brand }) => {
           </div>
         );
       })}
-      {sheet && (sheet.promos || []).length > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingTop: 4 }}>
+      {sheet && sheet.known && ((sheet.promos || []).length > 0 || (canEdit && skuRows.length > 0)) && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 4 }}>
           <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-1)' }}>Promotions</div>
-          {sheet.promos.map((p, i) => {
-            const sym = { cad: 'CA$', usd: 'US$', gbp: '£', eur: '€', berlinEur: '€', romeEur: '€' }[p.currency] || '';
-            const money = (n) => `${sym}${Number(n) % 1 === 0 ? Number(n) : Number(n).toFixed(2)}`;
-            const day = (d) => new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
-            return (
-              <div key={i} style={{ fontSize: 12, color: p.active ? 'var(--ink-1)' : 'var(--ink-3)' }}>
-                {p.name} · {p.city} · {day(p.start)}{p.end !== p.start ? ` – ${day(p.end)}` : ''} · {money(p.price)}
-                {p.was ? ` (was ${money(p.was)})` : ''}{p.active ? ' · on now' : ''}
+          {(sheet.promos || []).map((p) => (
+            <div key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ flex: '1 1 auto', minWidth: 0, fontSize: 12, color: p.active ? 'var(--ink-1)' : 'var(--ink-3)' }}>
+                {p.name} · {p.city} · {promoDay(p.start)}{p.end !== p.start ? ` to ${promoDay(p.end)}` : ''} · {promoMoney(p.currency, p.price)}
+                {p.was ? ` (was ${promoMoney(p.currency, p.was)})` : ''}{p.active ? ' · on now' : ''}
+                <div style={note}>
+                  {p.removable ? (p.by ? `Added in the CMS by ${p.by}` : 'Added in the CMS') : 'From the New York Square till. Change it in Square'}
+                  {p.removable && p.source && p.source !== 'CMS' ? ` (sheet "${p.source}")` : ''}
+                </div>
               </div>
-            );
-          })}
-          <div style={note}>During a promotion, its price replaces the one typed here.</div>
+              {canEdit && p.removable && (
+                <Button variant="ghost" size="sm" disabled={saving} onClick={() => removePromo(p)}>Remove</Button>
+              )}
+            </div>
+          ))}
+          {canEdit && skuRows.length > 0 && !promo && (
+            <div>
+              <Button variant="ghost" size="sm" disabled={saving}
+                onClick={() => setPromo({ ...EMPTY_PROMO, row: skuRows[0].product })}>
+                Add a promotion in {cityLabel}
+              </Button>
+            </div>
+          )}
+          {promo && (
+            <div style={{
+              display: 'flex', flexDirection: 'column', gap: 8, padding: 10,
+              border: 'var(--border)', borderRadius: 6, background: 'var(--ink-9)',
+            }}>
+              <div style={{ fontSize: 12, color: 'var(--ink-1)' }}>
+                New promotion in {cityLabel}. Pick another city above to change it.
+              </div>
+              {skuRows.length > 1 && (
+                <PromoField label="Product">
+                  <select style={promoBox} value={promo.row ?? ''}
+                    onChange={(e) => setPromo({ ...promo, row: e.target.value })}>
+                    {skuRows.map((r) => <option key={r.product ?? ''} value={r.product ?? ''}>{r.name}</option>)}
+                  </select>
+                </PromoField>
+              )}
+              <PromoField label="Offer name on screens">
+                <input style={promoBox} maxLength={40} placeholder="Christmas offer" value={promo.name}
+                  onChange={(e) => setPromo({ ...promo, name: e.target.value })} />
+              </PromoField>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8 }}>
+                <PromoField label="First day">
+                  <input style={promoBox} type="date" value={promo.start}
+                    onChange={(e) => setPromo({ ...promo, start: e.target.value })} />
+                </PromoField>
+                <PromoField label="Last day">
+                  <input style={promoBox} type="date" value={promo.end} min={promo.start || undefined}
+                    onChange={(e) => setPromo({ ...promo, end: e.target.value })} />
+                </PromoField>
+                <PromoField label={`Offer price (${symbol})`}>
+                  <input style={promoBox} inputMode="decimal" value={promo.price}
+                    onChange={(e) => setPromo({ ...promo, price: e.target.value.trim() })} />
+                </PromoField>
+                <PromoField label={`Was price (${symbol}), optional`}>
+                  <input style={promoBox} inputMode="decimal" value={promo.was}
+                    onChange={(e) => setPromo({ ...promo, was: e.target.value.trim(), wasConfirmed: false })} />
+                </PromoField>
+              </div>
+              {promo.was !== '' && (
+                <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12, color: 'var(--ink-2)' }}>
+                  <input type="checkbox" checked={promo.wasConfirmed} style={{ marginTop: 2 }}
+                    onChange={(e) => setPromo({ ...promo, wasConfirmed: e.target.checked })} />
+                  <span>
+                    The store charged {promoMoney(cur, promo.was)} for this before the offer. Screens show it
+                    crossed out, and a was price that was never charged is against the law.
+                  </span>
+                </label>
+              )}
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <Button variant="primary" size="sm" disabled={!!promoProblem || saving} onClick={savePromo}>
+                  {saving ? 'Saving…' : 'Save promotion'}
+                </Button>
+                <Button variant="ghost" size="sm" disabled={saving} onClick={() => setPromo(null)}>Cancel</Button>
+                {promoProblem && <span style={note}>{promoProblem}</span>}
+              </div>
+            </div>
+          )}
+          <div style={note}>
+            During a promotion, its price replaces the one typed here. Screens change at midnight in the store's city.
+          </div>
         </div>
       )}
       {sheet?.manual?.updatedAt && (
