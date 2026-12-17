@@ -90,11 +90,17 @@ the new connection data where noted.
    06:00 local time (`Updater.kt`); content doesn't. Owner: Claude to build, Ben
    to approve. Next step: agree the default window and how Push now looks at the
    17/12 session. Target: PR open by 23/12/2026.
-3. **USB seeding for new installs and the London screens with no Ethernet port.**
-   Screen copies are named by their contents, so a screen can import a store's
-   playlist from a USB stick and only use Wi-Fi for changes. Owner: Claude.
-   Next step: check on 17/12 that an old London screen reads a USB stick. Target:
-   decide on 17/12.
+3. **USB Ethernet for the London screens with no Ethernet port.** (Replaces
+   USB seeding, which Ben dropped on 17/12.) The A64 boxes already load drivers
+   for Realtek RTL8152/8153 and ASIX adapters, and the player has no Wi-Fi-only
+   code paths: it uses whatever network Android makes the default. Ben tried an
+   adapter before and it didn't work reliably, so the problem is in the box or
+   the adapter set-up, not the app. Owner: Claude to diagnose over adb with the
+   adapter plugged in, Ben to supply the adapter and a cable. Next step: read the
+   kernel log, `ip link` and `dumpsys ethernet` / `dumpsys connectivity` with the
+   adapter in, then decide between a settings fix, a different adapter (powered
+   hub if it's a power drop-out) or a small player change. Target: diagnosis by
+   19/12/2026.
 4. **Store layouts for London and Toronto.** The dashboard's AI connection only
    returns the NYC store map. Raised as **GSD-0057** (store selector for the
    Store Map). Until then, pull screen positions from the Screens CMS. Owner:
@@ -163,5 +169,8 @@ What it means:
   than the time of the session. Either the clock is wrong or the reading was.
   A wrong clock would move the overnight app-update window, and the overnight
   content downloads planned in step 2, into trading hours.
-- **USB seeding still untested.** Plug a stick in and check `sm list-volumes all`
-  before deciding step 3.
+- **USB seeding dropped** (Ben, 17/12). USB Ethernet is step 3 instead.
+- **Clock is right, time zone is Asia/Tokyo** (auto time zone can't work
+  without a mobile network). App updates already use the store's city zone
+  (v0.2.19); overnight content downloads (step 2) must do the same. A screen
+  with no city in the CMS falls back to the box's zone.
