@@ -117,3 +117,47 @@ Parked until the connection data says otherwise:
 - Pull the screen list with locations from the Screens CMS to map clusters per
   store.
 - Agree the order of "Next" above.
+
+## 17/12/2026 session: findings from an old London screen
+
+Read over adb from Ben's PC by the Screens - Main session. Nothing was changed
+on the device.
+
+| | Result |
+|---|---|
+| Model | ADSA_OCT156V_T, Allwinner A64, 64-bit ARM |
+| Android | 6.0.1 (SDK 23), so the `legacy` build |
+| Player | 0.2.27-legacy (version code 227), the current release |
+| Memory | about 1 GB, **90 MB free** |
+| Storage | 3.3 GB free of 4.1 GB |
+| Ethernet | no built-in port. Drivers for USB Ethernet adapters (Realtek RTL8152/8153, ASIX) are loaded. Untested |
+| Wi-Fi chip | Realtek RTL8723BS, **2.4 GHz only** (confirmed) |
+| Link | ORBI20, channel 9 (2452 MHz), signal -45 to -49 dBm (strong), 72 Mbps |
+| Nearby networks | channel 1: 3, channel 6: 8, channel 9: 4 (ours included), channel 11: 4 |
+| USB stick | none seen (only internal storage listed) |
+| Video decoding | H.264 and HEVC in hardware up to 4096x2048. Fast enough for 1080p at 60 fps, but 4K only at about 15 fps. H.264 1080p measured at 56 fps |
+
+What it means:
+
+- **The signal is fine. The air is crowded.** At -45 dBm, coverage isn't the
+  problem. Channel 9 overlaps channels 6 and 11, so this screen shares airtime
+  with 15 other networks. Channel 1 has 3. 72 Mbps is the most this 1x1 chip
+  can manage on a 20 MHz channel, so link speed won't get better. Only less
+  contention will help.
+- **Quick fix, no code: set the Orbi to a fixed channel 1 at 20 MHz width**
+  rather than auto. Repeat the scan (step 7) in each store first, because this
+  one was taken wherever the screen sat for the session.
+- **USB Ethernet adapters are a real option for the London screens.** The
+  drivers are already on the box. Test with an RTL8153 adapter: check that
+  `eth0` appears and that the CMS Connection line (PR #256) shows "Wired".
+- **The 4K splash is confirmed as a problem on these boxes** (player review
+  finding 1). The decoder only manages about 15 fps at 4K, and with 90 MB of
+  RAM free, a 4K buffer is costly. Re-encode `res/raw/splash*.mp4` to 1080p.
+- **Storage is not a risk.** The cache stops downloading when free space falls
+  to 300 MB (`VideoCache.MIN_FREE_BYTES`), so the 8 GB cap never applies here.
+- **Check the box's clock.** The player's "last updated 17/12 17:53" is later
+  than the time of the session. Either the clock is wrong or the reading was.
+  A wrong clock would move the overnight app-update window, and the overnight
+  content downloads planned in step 2, into trading hours.
+- **USB seeding still untested.** Plug a stick in and check `sm list-volumes all`
+  before deciding step 3.
