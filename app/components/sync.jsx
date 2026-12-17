@@ -95,6 +95,9 @@ const syncHealth = (s, { reference, groupAnchorMs } = {}) => {
   if (st.missing > 0) {
     return { tone: 'err', label: `Can't play ${st.missing} of ${st.items}`, detail: 'This screen can\'t play some of the group\'s videos, so its slots are out of step with the others.' };
   }
+  if (st.state === 'hidden') {
+    return { tone: 'warn', label: 'Not on screen', detail: 'The player is running but its page is hidden, usually because the TV is switched off or on another input. Nothing plays, and proof of play doesn\'t count it.' };
+  }
   if (st.state === 'waiting') {
     return { tone: 'info', label: 'Waiting to start', detail: 'Ready for the group\'s next start.' };
   }
