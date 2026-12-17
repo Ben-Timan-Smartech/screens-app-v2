@@ -28,6 +28,8 @@ os.environ.setdefault("SCREENS_USERS_PATH", os.path.join(_STATE, "users.json"))
 import advertising as ads  # noqa: E402
 import auth                # noqa: E402
 import loop_job            # noqa: E402
+import media_copies        # noqa: E402
+import proof_video_job     # noqa: E402
 import serve               # noqa: E402
 import stitched_loop       # noqa: E402
 
@@ -261,6 +263,7 @@ class Server(unittest.TestCase):
         self.today = serve._city_today("TOR", self.now)
         self.bucket = {}          # what the job has written
         self.jobs = []            # what it was asked to make
+        self.video_jobs = []      # the proof videos it was asked to convert
 
         def stream(name, *a, **k):
             if name not in self.bucket:
@@ -276,6 +279,8 @@ class Server(unittest.TestCase):
             mock.patch.object(serve, "_COPY_MAP", FakeCopies()),
             mock.patch.object(serve, "_ad_proof", ads.Proof(read=serve._ads_proof_read)),
             mock.patch.object(serve, "_ads_run_job", self.jobs.append),
+            mock.patch.object(serve, "_ads_run_video_job", self.video_jobs.append),
+            mock.patch.object(serve, "_ADS_VIDEO_PIECE", 256 * 1024),
             mock.patch.object(serve, "_library_lookup_by_drive_id", no_file_of_that_name),
             mock.patch.object(serve, "_save_per_screen_soon", lambda: None),
             mock.patch.object(serve, "_save_per_screen", lambda: None),
@@ -307,6 +312,7 @@ class Server(unittest.TestCase):
         serve._events.clear()
         serve._ads.clear()
         serve._ads.update(ads.default_data())
+        serve._ads_uploads.clear()
 
     # -- helpers --
 
@@ -562,6 +568,12 @@ class Server(unittest.TestCase):
                 ("POST", "/api/ads/loops/nope/retry", {}, 404),
                 ("GET", "/api/ads/photos/ph-nope", None, 404),
                 ("GET", "/api/ads/photos/..%2f..%2fusers", None, 404),
+                ("GET", "/api/ads/videos/vd-nope", None, 404),
+                ("GET", "/api/ads/videos/vd-nope/original", None, 404),
+                ("POST", "/api/ads/videos/vd-nope/retry", {}, 404),
+                ("POST", "/api/ads/videos/uploads/0123456789abcdef?offset=0", {}, 404),
+                ("GET", "/proof/" + "0" * 32 + ".mp4", None, 404),
+                ("GET", "/proof/../users.json", None, 404),
                 ("GET", "/api/ads/bookings/bk-nope/proof", None, 404),
                 ("GET", "/api/ads/billboard/proof?from=x&to=y", None, 400)):
             with self.subTest(path=path, method=method):
@@ -626,6 +638,176 @@ class Server(unittest.TestCase):
         self.assertEqual(self.req("GET", photo["src"])[0].status, 404)
         self.assertEqual(self.req("POST", f"/api/ads/photos?booking={bid}", raw=b"<html>nope</html>")[0].status, 400)
         self.assertEqual(self.req("POST", "/api/ads/photos?booking=nope", raw=jpeg)[0].status, 404)
+
+
+    # -- videos filmed in store --
+
+    def send_video(self, bid, data, name="IMG_0420.MOV", caption=""):
+        """Upload as the page does: start, then pieces from wherever the server says."""
+        start = self.ok("POST", "/api/ads/videos", {"booking": bid, "name": name, "size": len(data), "caption": caption})
+        at, got = 0, None
+        while got is None or not got.get("done"):
+            r, out = self.req("POST", f"/api/ads/videos/uploads/{start['upload']}?offset={at}",
+                              raw=data[at:at + start["piece"]], headers={"Content-Type": "application/octet-stream"})
+            got = json.loads(out)
+            self.assertIn(r.status, (200, 409), out)
+            at = got["received"]
+        return start["upload"], got["videos"][-1]
+
+    def converted(self, v, **change):
+        """The job finishes converting the newest proof video."""
+        spec = self.video_jobs[-1]
+        folder = Path(self.dir) / "ad_proof" / "bucket" / spec["src"].rsplit("/", 1)[0]
+        (folder / "video.mp4").write_bytes(b"h264 copy")
+        (folder / "poster.jpg").write_bytes(b"\xff\xd8\xff\xe0still")
+        rec = {"state": "ready", "run": spec["run"], "bytes": 9, "seconds": 92.4, "width": 720, "height": 1280,
+               "poster": True, "filmedAt": 1797363130, **change}
+        (folder / "result.json").write_text(json.dumps(rec))
+        return spec
+
+    def test_a_video_from_the_store(self):
+        bid = self.book()
+        clip = bytes(range(256)) * 3000                    # 768,000 bytes: three pieces
+        upload, v = self.send_video(bid, clip, caption="  Filmed   Monday 2pm ")
+        self.assertEqual((v["state"], v["caption"], v["name"], v["bytes"], v["poster"]),
+                         ("waiting", "Filmed Monday 2pm", "IMG_0420.MOV", len(clip), None))
+        key = v["link"].rsplit("/", 1)[1][:-4]
+        self.assertRegex(key, r"^[0-9a-f]{32}$")
+        kept = Path(self.dir) / "ad_proof" / "bucket" / "ad_proof" / key / "original.mov"
+        self.assertEqual(kept.read_bytes(), clip)
+
+        # A last piece sent again (its answer was lost) still says it's done, once.
+        r, out = self.req("POST", f"/api/ads/videos/uploads/{upload}?offset=0", raw=clip[:10])
+        self.assertTrue(json.loads(out)["done"])
+        self.assertEqual(len(serve._ads["videos"]), 1)
+
+        # Before it's converted, the CMS plays what was uploaded, Range and all.
+        r, out = self.req("GET", v["src"], headers={"Range": "bytes=10-19"})
+        self.assertEqual((r.status, r.getheader("Content-Type"), out), (206, "video/quicktime", clip[10:20]))
+        self.assertEqual(r.getheader("Content-Range"), f"bytes 10-19/{len(clip)}")
+
+        self.tick()
+        self.assertEqual(self.video_jobs, [{"id": v["id"], "run": self.video_jobs[0]["run"],
+                                            "src": f"ad_proof/{key}/original.mov"}])
+        self.assertEqual(serve._ads["videos"][0]["state"], "converting")
+        self.tick()
+        self.assertEqual(len(self.video_jobs), 1)          # asked once
+
+        self.converted(v)
+        self.tick()
+        v = self.ok("GET", f"/api/ads/bookings/{bid}/proof")["videos"][0]
+        self.assertEqual((v["state"], v["seconds"], v["width"], v["filmedAt"]), ("ready", 92.4, 720, 1797363130))
+        r, out = self.req("GET", v["src"])
+        self.assertEqual((r.getheader("Content-Type"), out), ("video/mp4", b"h264 copy"))
+        self.assertEqual(self.req("GET", v["poster"])[1], b"\xff\xd8\xff\xe0still")
+        r, out = self.req("GET", v["original"])
+        self.assertEqual((out, r.getheader("Content-Disposition")), (clip, 'attachment; filename="IMG_0420.mov"'))
+        self.assertIn("private", r.getheader("Cache-Control"))
+
+        # The brand's link plays without signing in; the report has it, and its still.
+        with mock.patch.object(serve.Handler, "_require_perm", lambda self, perm: None):
+            self.assertEqual(self.req("GET", f"/proof/{key}.mp4")[1], b"h264 copy")
+            self.assertEqual(self.req("GET", f"/proof/{key}.jpg")[1], b"\xff\xd8\xff\xe0still")
+            self.assertEqual(self.req("GET", f"/proof/{'f' * 32}.mp4")[0].status, 404)
+        page = self.req("GET", f"/api/ads/bookings/{bid}/proof.html")[1].decode()
+        self.assertIn(f'href="{v["link"]}"', page)
+        self.assertIn(f'/proof/{key}.jpg" alt', page)
+        self.assertIn("Filmed Monday 2pm", page)
+        self.assertIn("Watch the video (1:32)", page)
+
+        self.ok("PATCH", v["src"], {"caption": ""})        # no caption: when the phone says it was filmed
+        filmed = serve._ads_when(1797363130, serve._CITY_ZONES["TOR"])   # 14:32 in Toronto, given a time zone database
+        self.assertIn(f"Filmed {filmed}", self.req("GET", f"/api/ads/bookings/{bid}/proof.html")[1].decode())
+
+        self.ok("DELETE", v["src"])
+        self.assertEqual(self.req("GET", f"/proof/{key}.mp4")[0].status, 404)
+        self.assertEqual(self.req("GET", v["src"])[0].status, 404)
+        for _ in range(50):
+            if not kept.exists():
+                break
+            time.sleep(0.05)
+        self.assertEqual(sorted(p.name for p in kept.parent.iterdir()), [])
+
+    def test_a_video_that_will_not_convert(self):
+        bid = self.book()
+        _, v = self.send_video(bid, b"not really a video")
+        self.tick()
+        spec = self.converted(v)
+        (Path(self.dir) / "ad_proof" / "bucket" / spec["src"].rsplit("/", 1)[0] / "result.json").write_text(
+            json.dumps({"state": "failed", "run": "an-earlier-run", "error": "old news"}))
+        self.tick()
+        self.assertEqual(serve._ads["videos"][0]["state"], "converting")    # not this attempt's
+        (Path(self.dir) / "ad_proof" / "bucket" / spec["src"].rsplit("/", 1)[0] / "result.json").write_text(
+            json.dumps({"state": "failed", "run": spec["run"], "error": "There's no picture in it."}))
+        self.tick()
+        v = self.ok("GET", f"/api/ads/bookings/{bid}/proof")["videos"][0]
+        self.assertEqual((v["state"], v["error"]), ("failed", "There's no picture in it."))
+        self.assertEqual(self.req("GET", v["src"])[1], b"not really a video")   # still there to download
+
+        self.ok("POST", f"{v['src']}/retry", {})
+        self.assertEqual(self.req("POST", f"{v['src']}/retry", {})[0].status, 409)
+        self.tick()
+        self.assertEqual(len(self.video_jobs), 2)
+        self.assertNotEqual(self.video_jobs[0]["run"], self.video_jobs[1]["run"])
+        self.tick(days=1)                                   # nothing heard back for an hour and more
+        self.assertEqual(serve._ads["videos"][0]["error"], "Converting it took too long.")
+
+        with mock.patch.object(serve, "_ads_run_video_job", side_effect=RuntimeError("no job")):
+            self.ok("POST", f"{v['src']}/retry", {})
+            self.tick()
+        self.assertEqual(serve._ads["videos"][0]["error"], "Couldn't start converting it: no job")
+
+    def test_what_a_video_upload_refuses(self):
+        bid = self.book()
+        for body, status in (({"booking": bid, "name": "notes.txt", "size": 10}, 400),
+                             ({"booking": bid, "name": "clip.mov", "size": 0}, 413),
+                             ({"booking": bid, "name": "clip.mov", "size": ads.VIDEO_MAX_BYTES + 1}, 413),
+                             ({"booking": "bk-nope", "name": "clip.mov", "size": 10}, 404)):
+            with self.subTest(body=body):
+                self.assertEqual(self.req("POST", "/api/ads/videos", body)[0].status, status)
+        size = 600 * 1024
+        up = self.ok("POST", "/api/ads/videos", {"booking": bid, "name": "clip.mp4", "size": size})["upload"]
+        piece = f"/api/ads/videos/uploads/{up}"
+        r, out = self.req("POST", f"{piece}?offset=1024", raw=b"x" * 1024)
+        self.assertEqual((r.status, json.loads(out)["received"]), (409, 0))           # carry on from 0
+        self.assertEqual(self.req("POST", f"{piece}?offset=0", raw=b"x" * 1000)[0].status, 400)   # not 256 KiB
+        self.assertEqual(self.req("POST", f"{piece}?offset=0", raw=b"x" * (512 * 1024))[0].status, 413)
+        with mock.patch.object(serve.Handler, "_require_perm", lambda self, perm: {**OWNER, "id": "someone-else"}):
+            self.assertEqual(self.req("POST", f"{piece}?offset=0", raw=b"x" * (256 * 1024))[0].status, 404)
+        self.assertEqual(serve._ads["videos"], [])
+
+    def test_a_video_goes_to_the_bucket(self):
+        bid = self.book()
+        sent = []
+
+        def piece(session, data, offset, size):
+            sent.append((session, offset, len(data), size))
+            return offset + len(data) - (1000 if offset == 0 else 0)    # the first time, it keeps a little less
+
+        with mock.patch.object(media_copies, "is_configured", lambda: True), \
+             mock.patch.object(media_copies, "start_upload", lambda *a: (sent.append(a), "https://up/session")[1]), \
+             mock.patch.object(media_copies, "send_piece", piece):
+            _, v = self.send_video(bid, b"v" * (300 * 1024), name="clip.mp4")
+            self.assertEqual(sent[0][1:], ("video/mp4", 300 * 1024, "no-store"))
+            self.assertRegex(sent[0][0], r"^ad_proof/[0-9a-f]{32}/original\.mp4$")
+            self.assertEqual([s[1:3] for s in sent[1:]], [(0, 256 * 1024), (256 * 1024 - 1000, 44 * 1024 + 1000)])
+            self.bucket[sent[0][0]] = b"from the bucket"
+            r, out = self.req("GET", v["src"])
+            self.assertEqual((out, r.getheader("Content-Type")), (b"from the bucket", "video/mp4"))
+
+            def refused(*a):
+                raise media_copies.GcsError(403, "no")
+            with mock.patch.object(media_copies, "start_upload", refused):
+                r, out = self.req("POST", "/api/ads/videos", {"booking": bid, "name": "clip.mov", "size": 10})
+            self.assertEqual(r.status, 502)
+            self.assertIn("isn't allowed to store videos", json.loads(out)["detail"])
+
+    def test_photo_captions_can_be_changed(self):
+        bid = self.book()
+        r, out = self.req("POST", f"/api/ads/photos?booking={bid}", raw=b"\xff\xd8\xff\xe0" + b"x" * 50)
+        photo = json.loads(out)["photos"][0]
+        self.ok("PATCH", photo["src"], {"caption": "Holt, Monday 15 December"})
+        self.assertEqual(self.ok("GET", f"/api/ads/bookings/{bid}/proof")["photos"][0]["caption"], "Holt, Monday 15 December")
 
     def test_billboard_proof(self):
         ny = serve._city_today("NYC")
@@ -718,6 +900,93 @@ class LoopJob(unittest.TestCase):
         self.assertEqual(got["state"], "ready", wrote)
         self.assertEqual((tmp / "out.mp4").stat().st_size, got["bytes"])
         self.assertEqual(sum(s["seconds"] for s in got["slots"]), got["seconds"])
+
+
+class ProofVideoJob(unittest.TestCase):
+    SRC = "ad_proof/" + "a" * 32 + "/original.mov"
+
+    def run_job(self, convert, src=SRC):
+        store = proof_video_job.Folder(Path(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, store.root, True)
+        if src.startswith("ad_proof/"):
+            store.put_json(src, {})                       # something to fetch
+        with mock.patch.object(proof_video_job, "convert", convert), mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(proof_video_job.main(json.dumps({"id": "vd-1", "run": "r1", "src": src}), store), 0)
+        return store
+
+    def test_reports_what_it_made(self):
+        def convert(src, work):
+            (work / "video.mp4").write_bytes(b"mp4")
+            return {"bytes": 3, "seconds": 1.5, "width": 720, "height": 1280, "poster": False}
+        store = self.run_job(convert)
+        rec = json.loads((store.root / "ad_proof" / ("a" * 32) / "result.json").read_text())
+        got = ads.clean_video_result(rec)
+        self.assertEqual((got["state"], got["run"], got["mp4Bytes"], got["poster"]), ("ready", "r1", 3, False))
+        self.assertEqual((store.root / "ad_proof" / ("a" * 32) / "video.mp4").read_bytes(), b"mp4")
+
+    def test_says_when_it_cannot(self):
+        def convert(src, work):
+            raise proof_video_job.ConvertError("There's no picture in it.")
+        store = self.run_job(convert)
+        rec = json.loads((store.root / "ad_proof" / ("a" * 32) / "result.json").read_text())
+        self.assertEqual((rec["state"], rec["error"], rec["run"]), ("failed", "There's no picture in it.", "r1"))
+
+    def test_only_touches_proof_videos(self):
+        for src in ("v/abc.mp4", "ad_proof/../copies/x.json", "ad_proof/" + "a" * 32 + "/result.json"):
+            with self.subTest(src):
+                store = self.run_job(lambda *a: self.fail("converted"), src=src)
+                found = {p.name: p.read_text() for p in store.root.rglob("*") if p.is_file()}
+                self.assertEqual(found, {src.rsplit("/", 1)[1]: "{}"} if src.startswith("ad_proof/") else {})
+
+    def test_the_picture(self):
+        hdr = proof_video_job.picture_filter({"transfer": "arib-std-b67", "matrix": "bt2020nc", "primaries": "bt2020"})
+        self.assertIn("zscale=tin=arib-std-b67:min=bt2020nc:pin=bt2020", hdr)
+        self.assertIn("tonemap=tonemap=hable", hdr)
+        plain = proof_video_job.picture_filter({"transfer": "bt709"})
+        self.assertNotIn("tonemap", plain)
+        self.assertTrue(plain.startswith("scale='min(1920,iw)':'min(1920,ih)'"))
+        self.assertNotIn("tonemap", proof_video_job.picture_filter({"transfer": "smpte2084"}, tone_map=False))
+        self.assertEqual(proof_video_job.filmed_at({"com.apple.quicktime.creationdate": "2026-12-15T14:32:10-0500"}),
+                         1797363130)
+        self.assertIsNone(proof_video_job.filmed_at({"creation_time": "2026-12-15T19:32:10.000000Z"}))
+
+    def test_results_are_checked(self):
+        ok = {"state": "ready", "run": "r", "bytes": 5, "seconds": 2.0, "width": 2, "height": 2, "poster": True}
+        self.assertEqual(ads.clean_video_result(ok)["mp4Bytes"], 5)
+        for bad in ({**ok, "bytes": "5"}, {**ok, "seconds": 0}, {**ok, "width": True}, {**ok, "state": "odd"}, [], None):
+            with self.subTest(bad):
+                self.assertIsNone(ads.clean_video_result(bad))
+        self.assertNotIn("filmedAt", ads.clean_video_result({**ok, "filmedAt": "yesterday"}))
+
+    def test_the_report_is_safe(self):
+        page = ads.booking_html(booking(), "Holt", ads.booking_report(booking(), []), [], "2026-12-20",
+                                [{"link": '"><script>', "poster": '"><script>', "seconds": 61, "caption": "<b>x"}])
+        self.assertNotIn("<script>", page)
+        self.assertNotIn("<b>x", page)
+        self.assertIn("Watch the video (1:01)", page)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+    def test_for_real(self):
+        """An iPhone-style clip: HDR (HLG) HEVC in a .mov, filmed upright, with Apple's date."""
+        import subprocess
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        made = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi",
+             "-i", "sine=d=2", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-tag:v", "hvc1", "-x265-params",
+             "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+             "-c:a", "aac", "-shortest", str(tmp / "hevc.mov")], capture_output=True)
+        if made.returncode:
+            self.skipTest("this ffmpeg can't make HEVC")
+        subprocess.run(["ffmpeg", "-v", "error", "-display_rotation", "90", "-i", str(tmp / "hevc.mov"), "-c", "copy",
+                        "-metadata", "com.apple.quicktime.creationdate=2026-12-15T14:32:10-0500",
+                        "-movflags", "use_metadata_tags", str(tmp / "IMG.mov")], check=True)
+        work = tmp / "work"
+        work.mkdir()
+        got = proof_video_job.convert(tmp / "IMG.mov", work)
+        self.assertEqual((got["width"], got["height"], got["poster"], got["filmedAt"]), (360, 640, True, 1797363130))
+        out = proof_video_job.facts(work / "video.mp4")
+        self.assertEqual((out["transfer"], out["tags"].get("com.apple.quicktime.creationdate")), ("bt709", None))
 
 
 if __name__ == "__main__":

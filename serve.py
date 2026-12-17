@@ -4044,7 +4044,13 @@ _ADS_TICK_SEC = 15
 _ADS_LOOP_MAX_SEC = 45 * 60       # a loop not made by now isn't coming
 _ADS_PROOF_SAVE_SEC = 120
 _ADS_PHOTO_MAX_BYTES = 6 * 1024 * 1024
+_ADS_VIDEO_PIECE = 8 * 1024 * 1024   # a video comes up this much at a time (a multiple of 256 KiB)
+_ADS_VIDEO_MAX_SEC = 60 * 60      # a conversion not done by now isn't coming
+_ADS_UPLOAD_TTL_SEC = 6 * 3600
+_ads_uploads: dict[str, dict] = {}   # video uploads under way, in memory only
+_ads_uploads_lock = threading.Lock()
 _ADS_BILLBOARD = "times-square"   # the billboard's name in the proof records
+_PROOF_KEY_IN_PATH = re.compile(r"(/proof/)[0-9a-f]{32}")
 _ADS_KEPT = ("items", "mixSplash", "contentMode")   # of a screen, under a loop
 _ads_save_lock = threading.Lock()
 _ads_wake = threading.Event()
@@ -4075,6 +4081,64 @@ def _ads_save_proof() -> None:
 
 def _ads_find(kind: str, wanted: str) -> dict | None:
     return next((x for x in _ads[kind] if x.get("id") == wanted), None)
+
+
+# Videos filmed in store (advertising.proof_object) live in the media bucket,
+# not under /data: they're big, and writes there are rate-limited.
+def _ads_local() -> Path | None:
+    """With no media bucket (a local run), a folder laid out like the bucket."""
+    return None if media_copies.is_configured() else ADS_PROOF_DIR / "bucket"
+
+
+def _ads_store_read(name: str) -> bytes | None:
+    """A small object, or None if there isn't one (yet)."""
+    local = _ads_local()
+    if local is not None:
+        try:
+            return (local / name).read_bytes()
+        except OSError:
+            return None
+    try:
+        return b"".join(chunk for *_rest, chunk in media_copies.stream_object(name))
+    except Exception as e:
+        if getattr(e, "code", None) != 404:
+            print(f"[ads] couldn't read a proof video's {name.rsplit('/', 1)[-1]}: {e}", file=sys.stderr)
+        return None
+
+
+def _ads_store_delete(names: list[str]) -> None:
+    """Best effort: an object left behind costs pennies."""
+    local = _ads_local()
+    for name in names:
+        try:
+            if local is not None:
+                (local / name).unlink(missing_ok=True)
+            else:
+                media_copies.delete(name)
+        except Exception as e:
+            print(f"[ads] couldn't delete a proof video's {name.rsplit('/', 1)[-1]}: {e}", file=sys.stderr)
+
+
+def _ads_upload_start(name: str, ctype: str, size: int) -> str:
+    """Where the pieces of a new upload go."""
+    local = _ads_local()
+    if local is not None:
+        (local / name).parent.mkdir(parents=True, exist_ok=True)
+        (local / name).write_bytes(b"")
+        return "local"
+    # Never cached: deleted in the CMS means gone, not kept for an hour.
+    return media_copies.start_upload(name, ctype, size, "no-store")
+
+
+def _ads_upload_piece(up: dict, data: bytes, offset: int) -> int:
+    """Pass one piece on. Returns how many bytes are kept so far."""
+    if up["session"] == "local":
+        with open(_ads_local() / up["object"], "r+b") as fh:
+            fh.seek(offset)
+            fh.write(data)
+            fh.truncate()
+        return offset + len(data)
+    return media_copies.send_piece(up["session"], data, offset, up["size"])
 
 
 def _ads_source(video: dict) -> dict:
@@ -4236,8 +4300,24 @@ def _ads_loop_record(key: str) -> dict | None:
 
 def _ads_run_job(spec: dict) -> None:
     """Ask the screen-copies job to make one loop."""
+    _run_screen_copies_job("AD_LOOP_SPEC", spec)
+
+
+def _ads_run_video_job(spec: dict) -> None:
+    """Ask the screen-copies job to convert one proof video."""
+    local = _ads_local()
+    if local is not None:
+        print("[ads] there's no media bucket, so proof videos aren't converted by themselves. To convert this one: "
+              f"python jobs/screen_copies/proof_video_job.py --local \"{local}\" '{json.dumps(spec)}'", file=sys.stderr)
+        return
+    _run_screen_copies_job("AD_PROOF_VIDEO_SPEC", spec)
+
+
+def _run_screen_copies_job(env: str, spec: dict) -> None:
+    """Run the screen-copies job once, with `env` set to `spec` (see
+    jobs/screen_copies/main.py)."""
     if _COPY_MAP is None:
-        raise RuntimeError("loops are only made on the live server")
+        raise RuntimeError("the job is only run from the live server")
     job = os.environ.get("SCREENS_LOOP_JOB", "").strip()      # projects/…/locations/…/jobs/…
     if not job:
         # The job sits in the same project and region as this server.
@@ -4246,7 +4326,7 @@ def _ads_run_job(spec: dict) -> None:
         with urllib.request.urlopen(req, timeout=10) as r:
             job = r.read().decode().strip().replace("/regions/", "/locations/") + "/jobs/screen-copies"
     body = {"overrides": {"taskCount": 1, "containerOverrides": [
-        {"env": [{"name": "AD_LOOP_SPEC", "value": json.dumps(spec)}]}]}}
+        {"env": [{"name": env, "value": json.dumps(spec)}]}]}}
     req = urllib.request.Request(f"https://run.googleapis.com/v2/{job}:run", data=json.dumps(body).encode(),
                                  headers={"Authorization": f"Bearer {media_copies.token()}",
                                           "Content-Type": "application/json"})
@@ -4290,6 +4370,45 @@ def _ads_loops(wanted: list, now: float) -> bool:
     return put(key, {"state": "building", "run": run, "at": round(now)})
 
 
+def _ads_videos_step(now: float) -> bool:
+    """Have new proof videos converted, and pick up the ones the job has
+    finished. Talks to the network, so not inside _STATE_LOCK. True if a
+    record changed."""
+    with _STATE_LOCK:
+        todo = [dict(v) for v in _ads["videos"] if v.get("state") in ("waiting", "converting")]
+    changed = False
+    for v in todo:
+        if v["state"] == "waiting":
+            run = secrets.token_hex(8)
+            fields = {"state": "converting", "run": run, "startedAt": round(now)}
+            try:
+                _ads_run_video_job({"id": v["id"], "run": run, "src": advertising.proof_object(v, "original")})
+            except Exception as e:
+                print(f"[ads] couldn't start converting {v['id']}: {e}", file=sys.stderr)
+                fields = {"state": "failed", "error": f"Couldn't start converting it: {e}"[:200]}
+        else:
+            raw = _ads_store_read(advertising.proof_object(v, "result"))
+            try:
+                got = advertising.clean_video_result(json.loads(raw)) if raw else None
+            except ValueError:
+                got = None
+            if got and got["run"] == v.get("run"):
+                fields = got
+            elif now - (v.get("startedAt") or now) > _ADS_VIDEO_MAX_SEC:
+                fields = {"state": "failed", "error": "Converting it took too long."}
+            else:
+                continue
+        with _STATE_LOCK:
+            cur = _ads_find("videos", v["id"])
+            if cur is None or cur.get("state") != v["state"] or cur.get("run") != v.get("run"):
+                continue                       # deleted, or tried again, meanwhile
+            cur.update(fields)
+            if cur["state"] != "failed":
+                cur.pop("error", None)
+            changed = True
+    return changed
+
+
 def _ads_tick(now: float) -> None:
     wanted: list = []
     log: list[str] = []
@@ -4300,6 +4419,7 @@ def _ads_tick(now: float) -> None:
     if _ads_loops(wanted, now):
         changed = True
         _ads_wake.set()                        # go straight on to the next step
+    changed |= _ads_videos_step(now)
     if changed:
         _ads_save()
     for text in log:
@@ -6535,6 +6655,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # only at the private link (see billboard.py); anything else is 404.
         if raw_path.startswith("/billboard/"):
             self._serve_billboard_page(raw_path[len("/billboard/"):]); return
+        # A video filmed in store, from a brand's proof of play report. Public,
+        # but only at the video's own random link.
+        m_proof = re.match(r"^/proof/([0-9a-f]{32})\.(mp4|jpg)$", raw_path)
+        if m_proof:
+            self._serve_ads_proof_link(m_proof.group(1), m_proof.group(2)); return
         super().do_GET()
 
     def do_HEAD(self) -> None:
@@ -6579,6 +6704,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0] == "/api/ads/photos":
             self._serve_ads_photo()
+            return
+        m_up = re.match(r"^/api/ads/videos/uploads/([0-9a-f]{16})$", self.path.split("?", 1)[0])
+        if m_up:
+            self._serve_ads_video_piece(m_up.group(1))
             return
         m_bb = re.match(r"^/api/billboard/([A-Za-z0-9_-]{16,64})/report$", self.path.split("?", 1)[0])
         if m_bb:
@@ -8273,6 +8402,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/ads/plan":
             self._serve_ads_plan(body)
+            return
+        if path == "/api/ads/videos":
+            self._serve_ads_video_start(body)
             return
         if path.startswith("/api/ads/"):
             self._serve_ads_write("POST", path, body)
@@ -11056,6 +11188,82 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             found = [dict(x) for x in _ads["photos"] if x.get("bookingId") == booking_id]
         return [{**x, "src": f"/api/ads/photos/{x['id']}"} for x in sorted(found, key=lambda x: x["at"])]
 
+    def _ads_videos(self, booking_id: str) -> list[dict]:
+        """The videos people have added to a booking, oldest first. `link` is
+        the brand's: it plays without signing in."""
+        base = self._base_url()
+        with _STATE_LOCK:
+            found = [dict(x) for x in _ads["videos"] if x.get("bookingId") == booking_id]
+        out = []
+        for v in sorted(found, key=lambda x: x["at"]):
+            src = f"/api/ads/videos/{v['id']}"
+            out.append({**{k: v.get(k) for k in ("id", "at", "by", "caption", "name", "bytes", "state", "error",
+                                                 "seconds", "width", "height", "filmedAt")},
+                        "src": src, "original": f"{src}/original",
+                        "poster": f"{src}/poster.jpg" if v.get("poster") else None,
+                        "link": f"{base}/proof/{v['key']}.mp4"})
+        return out
+
+    def _ads_send_video(self, v: dict, what: str) -> None:
+        """Part of a proof video, Range and all. `what`: "best" (the copy that
+        plays anywhere once it's made, else the upload), "original" (as a
+        download) or "poster"."""
+        if what == "best":
+            what = "video" if v.get("state") == "ready" else "original"
+        if what == "poster" and not v.get("poster"):
+            self._send_json({"error": "not_found"}, status=404); return
+        name = advertising.proof_object(v, what)
+        ctype = {"video": "video/mp4", "poster": "image/jpeg"}.get(what) or advertising.VIDEO_TYPES[v["ext"]]
+        download = None
+        if what == "original":
+            stem = re.sub(r"[^A-Za-z0-9_-]+", "-", (v.get("name") or "").rsplit(".", 1)[0]).strip("-")[:60]
+            download = f"{stem or 'video'}.{v['ext']}"
+        local = _ads_local()
+        if local is not None:
+            self._ads_send_file(local / name, ctype, download); return
+        size = {"video": v.get("mp4Bytes"), "original": v.get("bytes")}.get(what) or 0
+        self._serve_media_from_drive(f"proof video {v['id']}", False, copy_rec={"object": name, "bytes": size},
+                                     ctype_is=ctype, download_as=download, cache="private, max-age=3600")
+
+    def _ads_send_file(self, path: Path, ctype: str, download: str | None) -> None:
+        """A local run's stand-in for the bucket (small files only)."""
+        try:
+            data = path.read_bytes()
+        except OSError:
+            self._send_json({"error": "not_found"}, status=404); return
+        m = RANGE_RE.match(self.headers.get("Range") or "")
+        start, end = 0, len(data) - 1
+        if m:
+            start = int(m.group(1))
+            end = min(int(m.group(2)) if m.group(2) else end, end)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{len(data)}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        self.send_response(206 if m else 200)
+        if m:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        if download:
+            self.send_header("Content-Disposition", f'attachment; filename="{download}"')
+        self.end_headers()
+        self.wfile.write(data[start:end + 1])
+
+    def _serve_ads_proof_link(self, key: str, kind: str) -> None:
+        """/proof/<key>.mp4 and .jpg: a video filmed in store and its still,
+        for the brand, without signing in. The key is the video's own and
+        random. It stops working when the video is deleted in the CMS."""
+        with _STATE_LOCK:
+            v = dict(next((x for x in _ads["videos"] if billboard.key_matches(x.get("key") or "", key)), None) or {})
+        if not v:
+            self.send_error(404); return
+        self._ads_send_video(v, "best" if kind == "mp4" else "poster")
+
     def _serve_ads_get(self, path: str) -> None:
         user = self._require_perm("ads.view")
         if user is None:
@@ -11070,6 +11278,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if not known:
                 self._send_json({"error": "not_found"}, status=404); return
             self._ads_picture(ADS_PROOF_DIR / "photos" / f"{m.group(1)}.jpg"); return
+
+        m = re.match(r"^/api/ads/videos/([a-z0-9-]{1,40})(/original|/poster\.jpg)?$", path)
+        if m:
+            with _STATE_LOCK:
+                v = dict(_ads_find("videos", m.group(1)) or {})
+            if not v:
+                self._send_json({"error": "not_found"}, status=404); return
+            self._ads_send_video(v, {None: "best", "/original": "original", "/poster.jpg": "poster"}[m.group(2)])
+            return
 
         m = re.match(r"^/api/ads/bookings/([a-z0-9-]{1,40})/proof(\.csv|\.html)?$", path)
         if m:
@@ -11099,13 +11316,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._ads_bytes(advertising.booking_csv(b, days).encode("utf-8"), "text/csv; charset=utf-8", name); return
         report = advertising.booking_report(b, days)
         photos = self._ads_photos(b["id"])
+        videos = self._ads_videos(b["id"])
         if kind == ".html":
-            pics = [{"src": x["src"], "caption": x.get("caption") or _ads_when(x["at"], _CITY_ZONES[p["city"]])}
-                    for x in photos]
-            self._ads_bytes(advertising.booking_html(b, p["name"], report, pics, until).encode("utf-8"),
-                            "text/html; charset=utf-8"); return
+            zone = _CITY_ZONES[p["city"]]
+            pics = [{"src": x["src"], "caption": x.get("caption") or _ads_when(x["at"], zone)} for x in photos]
+            # The brand's own link, and its still, so the page works saved or printed.
+            vids = [{"link": v["link"], "poster": v["link"][:-len(".mp4")] + ".jpg" if v["poster"] else None,
+                     "seconds": v["seconds"],
+                     "caption": v["caption"] or (f"Filmed {_ads_when(v['filmedAt'], zone)}" if v["filmedAt"]
+                                                 else f"Added {_ads_when(v['at'], zone)}")}
+                    for v in videos]
+            page = advertising.booking_html(b, p["name"], report, pics, until, vids)
+            self._ads_bytes(page.encode("utf-8"), "text/html; charset=utf-8"); return
         self._send_json({"booking": {**b, "state": _ads_booking_state(b, today)}, "place": p["name"],
-                         "until": until, "report": report, "photos": photos})
+                         "until": until, "zone": _CITY_ZONES[p["city"]], "report": report,
+                         "photos": photos, "videos": videos})
 
     def _serve_ads_billboard_proof(self, as_page: bool) -> None:
         """?from=&to= (days in New York), and &brand= for the page's heading."""
@@ -11131,9 +11356,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         user = self._require_perm("ads.edit")
         if user is None:
             return
+        gone: list[dict] = []
         try:
             with _STATE_LOCK:
-                status, text = self._ads_write(method, path, body, user.get("display_name") or "")
+                status, text = self._ads_write(method, path, body, user.get("display_name") or "", gone)
         except advertising.AdError as e:
             self._send_json({"error": "invalid", "detail": str(e)}, status=400); return
         if status != 200:
@@ -11141,14 +11367,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         _ads_save()
         _ads_wake.set()
+        if gone:                               # a deleted video's files, off the request
+            names = [advertising.proof_object(v, part) for v in gone
+                     for part in ("original", *advertising.VIDEO_PARTS)]
+            threading.Thread(target=_ads_store_delete, args=(names,), daemon=True, name="ads-delete").start()
         if text:
             _log_activity("settings", text, who=user.get("display_name"), icon="schedule")
         self._send_json(_ads_payload(user))
 
-    def _ads_write(self, method: str, path: str, body: dict, who: str) -> tuple[int, str | None]:
+    def _ads_write(self, method: str, path: str, body: dict, who: str,
+                   gone: list | None = None) -> tuple[int, str | None]:
         """Make one change: (200, what to put in the activity log), or a 4xx
-        status and what to tell the person. Caller must hold _STATE_LOCK."""
-        m = re.match(r"^/api/ads/(placements|bookings|loops|photos)(?:/([a-z0-9-]{1,40})(?:/(retake|retry))?)?$", path)
+        status and what to tell the person. A deleted video goes in `gone`,
+        for its files to be deleted. Caller must hold _STATE_LOCK."""
+        m = re.match(r"^/api/ads/(placements|bookings|loops|photos|videos)(?:/([a-z0-9-]{1,40})(?:/(retake|retry))?)?$",
+                     path)
         if not m:
             return 404, None
         kind, one, act = m.groups()
@@ -11162,10 +11395,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return 404, "It's gone. Someone else may have deleted it."
         if not act and method != {True: "PATCH", False: "POST"}[bool(one)] and not (one and method == "DELETE"):
             return 404, None
-        if kind == "photos":
-            if method != "DELETE":
-                return 404, None
-            _ads["photos"].remove(thing)
+        if kind in ("photos", "videos"):
+            if not one:
+                return 404, None                # added by their own upload routes
+            if act:
+                if kind != "videos" or act != "retry" or method != "POST":
+                    return 404, None
+                if thing.get("state") != "failed":
+                    return 409, "It isn't waiting to be tried again."
+                thing["state"] = "waiting"
+                thing.pop("error", None)
+                return 200, None
+            if method == "PATCH":
+                thing["caption"] = advertising.caption(body.get("caption"))
+                return 200, None
+            _ads[kind].remove(thing)
+            if kind == "videos" and gone is not None:
+                gone.append(dict(thing))
             return 200, None
         if kind == "placements":
             return self._ads_write_placement(method, thing, act, body)
@@ -11279,6 +11525,111 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             _ads["photos"].append(photo)
         _ads_save()
         self._send_json({"ok": True, "photos": self._ads_photos(q["booking"])})
+
+    def _serve_ads_video_start(self, body: dict) -> None:
+        """POST /api/ads/videos {booking, name, size, caption}: get ready for a
+        video filmed in store. The page then sends it in pieces to
+        /api/ads/videos/uploads/<upload>, and each goes straight on to the
+        media bucket, so the video is never held here (or on /data) whole."""
+        user = self._require_perm("ads.edit")
+        if user is None:
+            return
+        ext = advertising.video_ext(body.get("name"))
+        try:
+            size = int(body.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if ext is None:
+            self._send_json({"error": "not_video", "detail": "That isn't a video this page can take. "
+                             "Use the .mov or .mp4 the phone made."}, status=400); return
+        if not 0 < size <= advertising.VIDEO_MAX_BYTES:
+            self._send_json({"error": "bad_size", "detail": "That video is over 2 GB. Send a shorter one."},
+                            status=413); return
+        with _STATE_LOCK:
+            known = _ads_find("bookings", str(body.get("booking") or "")) is not None
+        if not known:
+            self._send_json({"error": "not_found"}, status=404); return
+        video = {"id": advertising.new_id("vd"), "bookingId": str(body["booking"]), "key": secrets.token_hex(16),
+                 "ext": ext, "name": advertising.caption(body.get("name"))[:120], "bytes": size,
+                 "caption": advertising.caption(body.get("caption")), "by": user.get("display_name") or ""}
+        name = advertising.proof_object(video, "original")
+        try:
+            session = _ads_upload_start(name, advertising.VIDEO_TYPES[ext], size)
+        except Exception as e:
+            print(f"[ads] couldn't start uploading a video: {e}", file=sys.stderr)
+            detail = ("The server isn't allowed to store videos yet. See \"Videos\" in docs/advertising.md."
+                      if getattr(e, "status", None) == 403 else "Couldn't start the upload. Try again.")
+            self._send_json({"error": "not_started", "detail": detail}, status=502); return
+        upload = secrets.token_hex(8)
+        now = time.time()
+        with _ads_uploads_lock:
+            for old in [k for k, u in _ads_uploads.items() if now - u["touched"] > _ADS_UPLOAD_TTL_SEC]:
+                del _ads_uploads[old]
+            _ads_uploads[upload] = {"video": video, "session": session, "object": name, "size": size,
+                                    "received": 0, "owner": user.get("id"), "touched": now,
+                                    "busy": False, "done": False}
+        self._send_json({"ok": True, "upload": upload, "piece": _ADS_VIDEO_PIECE})
+
+    def _serve_ads_video_piece(self, upload: str) -> None:
+        """POST /api/ads/videos/uploads/<upload>?offset=N: the video's bytes
+        from N on. Answers {received}: send the next piece from there, which
+        also covers a piece sent twice. The last one adds the video to the
+        booking ({done, videos}), and the background thread has it converted."""
+        user = self._require_perm("ads.edit")
+        if user is None:
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            offset = int((urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("offset") or ["-1"])[0])
+        except ValueError:
+            length, offset = 0, -1
+        if not 0 < length <= _ADS_VIDEO_PIECE:
+            self._send_json({"error": "bad_size"}, status=413); return
+        data = self.rfile.read(length)
+        with _ads_uploads_lock:
+            up = _ads_uploads.get(upload)
+            if up is None or up["owner"] != user.get("id"):
+                self._send_json({"error": "not_found", "detail": "That upload has expired. Add the video again."},
+                                status=404); return
+            if not up["done"]:
+                if up["busy"]:
+                    self._send_json({"error": "busy", "received": up["received"]}, status=409); return
+                if offset != up["received"]:
+                    self._send_json({"error": "wrong_place", "received": up["received"]}, status=409); return
+                last = offset + length == up["size"]
+                if offset + length > up["size"] or (not last and length % (256 * 1024)):
+                    self._send_json({"error": "bad_piece"}, status=400); return
+                up["busy"] = True
+        if not up["done"]:
+            try:
+                received = _ads_upload_piece(up, data, offset)
+            except Exception as e:
+                print(f"[ads] a video piece didn't go through: {e}", file=sys.stderr)
+                received = None
+            with _ads_uploads_lock:
+                up["busy"] = False
+                up["touched"] = time.time()
+                if received is not None:
+                    up["received"] = received
+                finished = received is not None and received >= up["size"] and not up["done"]
+                if finished:
+                    up["done"] = True
+            if received is None:
+                self._send_json({"error": "not_sent", "received": up["received"]}, status=502); return
+            if not finished:
+                self._send_json({"ok": True, "received": received}); return
+            video = {**up["video"], "at": round(time.time()), "state": "waiting"}
+            with _STATE_LOCK:
+                still = _ads_find("bookings", video["bookingId"]) is not None
+                if still:
+                    _ads["videos"].append(video)
+            if not still:
+                _ads_store_delete([up["object"]])
+                self._send_json({"error": "not_found", "detail": "That booking has been deleted."}, status=404); return
+            _ads_save()
+            _ads_wake.set()                    # have it converted now
+        self._send_json({"ok": True, "received": up["size"], "done": True,
+                         "videos": self._ads_videos(up["video"]["bookingId"])})
 
     # ── Times Square billboard ─────────────────────────────────────
 
@@ -12032,7 +12383,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             pass
 
     def _serve_media_from_drive(self, file_id: str, head_only: bool, via_bucket: bool = False,
-                                copy_rec: dict | None = None) -> None:
+                                copy_rec: dict | None = None, ctype_is: str | None = None,
+                                download_as: str | None = None, cache: str = "public, max-age=3600") -> None:
         """Stream a Drive file out via /media/<file_id>.
 
         Storage plan step 2 (04/12/2026): when the screen-copies job has a copy
@@ -12043,7 +12395,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         pass through this server. If the bucket fails before anything is sent,
         it falls back to Drive.
 
-        `copy_rec` is for an advertising loop, which is only in the bucket.
+        `copy_rec` is for an advertising loop, which is only in the bucket,
+        and for a proof video, which also says its type (`ctype_is`), may be a
+        download (`download_as`), and isn't for any cache but the browser's.
 
         Forwards the client's Range header to Drive's alt=media endpoint
         and pipes the response back to the HTTP socket. The drive_client
@@ -12077,7 +12431,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         stream = _from_drive
         size = 0
-        ctype = "video/mp4"
+        ctype = ctype_is or "video/mp4"
         cached = _library_lookup_by_drive_id(file_id)
         if copy_rec:
             obj = copy_rec["object"]
@@ -12119,7 +12473,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             if size:
                 self.send_header("Content-Length", str(size))
-            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             return
 
@@ -12186,7 +12540,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                 chunked = self._chunks_allowed()
                         self.send_header("Content-Type", ctype)
                         self.send_header("Accept-Ranges", "bytes")
-                        self.send_header("Cache-Control", "public, max-age=3600")
+                        self.send_header("Cache-Control", cache)
+                        if download_as:
+                            self.send_header("Content-Disposition", f'attachment; filename="{download_as}"')
                         self.end_headers()
                         headers_sent = True
                     try:
@@ -12284,8 +12640,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     # Quieter than the default stdlib log line.
     def log_message(self, fmt: str, *args) -> None:
         # The request line carries the path, and the billboard's path is its
-        # key: mask it so it never reaches Cloud Logging.
-        sys.stderr.write(f"{self.address_string()} - {billboard.redact(fmt % args)}\n")
+        # key (so is a proof video's): mask it so it never reaches Cloud Logging.
+        line = _PROOF_KEY_IN_PATH.sub(r"\1[key]", billboard.redact(fmt % args))
+        sys.stderr.write(f"{self.address_string()} - {line}\n")
 
     def handle_one_request(self) -> None:
         try:

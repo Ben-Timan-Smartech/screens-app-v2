@@ -7,7 +7,8 @@
 // bookings stay in the Billboard Scheduler.
 //
 //   #/advertising                    placements and bookings
-//   #/advertising/proof/<booking>    one booking's proof of play
+//   #/advertising/proof/<booking>    one booking's proof of play, with photos
+//                                    and videos filmed in store
 //   #/advertising/billboard          the billboard's
 
 const adCall = async (method, path, body) => {
@@ -31,7 +32,10 @@ const adDay = (d, year) => d ? new Date(`${d}T12:00:00`).toLocaleDateString('en-
 
 const adDates = (a, b) => a === b ? adDay(a, true) : `${adDay(a, a.slice(0, 4) !== b.slice(0, 4))} to ${adDay(b, true)}`;
 
-const adWhen = (ts) => new Date(ts * 1000).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+// In the store's own time zone when it's known.
+const adWhen = (ts, zone) => new Date(ts * 1000).toLocaleString('en-GB', {
+  day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', ...(zone ? { timeZone: zone } : {}),
+});
 
 const adLong = (sec) => {
   const m = Math.round(sec / 60);
@@ -587,19 +591,70 @@ const AdPage = ({ children }) => {
 
 const AdHeading = ({ children }) => <h2 style={{ margin: '6px 0 -4px', fontSize: 15, fontWeight: 600, color: 'var(--ink-0)' }}>{children}</h2>;
 
-const AdPictures = ({ pics, onRemove }) => (
+const AdPictures = ({ pics, onRemove, onCaption, zone }) => (
   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 12 }}>
     {pics.map((p) => (
       <div key={p.src} style={{ minWidth: 0 }}>
         <a href={p.src} target="_blank" rel="noreferrer"><img src={p.src} alt="" loading="lazy" style={{ width: '100%', aspectRatio: '4 / 3', objectFit: 'cover', borderRadius: 4, display: 'block', background: 'var(--ink-8)' }} /></a>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
-          <span style={{ fontSize: 12, color: 'var(--ink-4)', flex: 1 }}>{p.caption || adWhen(p.at)}</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 2, marginTop: 4 }}>
+          <span style={{ fontSize: 12, color: 'var(--ink-4)', flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{p.caption || adWhen(p.at, zone)}</span>
+          {onCaption && <Button size="sm" variant="ghost" icon={<Icon.edit size={12} />} title="Change the caption" onClick={() => onCaption(p)} />}
           {onRemove && <Button size="sm" variant="ghost" icon={<Icon.trash size={12} />} title="Remove this photo" onClick={() => onRemove(p)} />}
         </div>
       </div>
     ))}
   </div>
 );
+
+// A video filmed in store. It plays where it is; the brand's link plays
+// without signing in to the CMS.
+const AdVideo = ({ v, zone, edit, onChange }) => {
+  const [playing, setPlaying] = React.useState(false);
+  const [cant, setCant] = React.useState(false);
+  const ready = v.state === 'ready';
+  const label = v.caption || (v.filmedAt ? `Filmed ${adWhen(v.filmedAt, zone)}` : `Added ${adWhen(v.at, zone)}`);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(v.link);
+      showToast('Link copied. Anyone with it can watch this video.', 'ok');
+    } catch (e) { window.prompt('The brand\'s link to this video:', v.link); }
+  };
+  const cantPlay = (el) => { if (el) el.pause(); setPlaying(false); setCant(true); };
+  const box = { width: '100%', aspectRatio: '4 / 3', borderRadius: 4, display: 'block', background: '#0a0a0a' };
+  return (
+    <div style={{ minWidth: 0 }}>
+      {playing
+        ? <video src={v.src} poster={v.poster || undefined} controls autoPlay playsInline style={{ ...box, objectFit: 'contain' }}
+                 onError={() => cantPlay(null)}
+                 // A browser without HEVC plays the sound over a blank picture and says nothing.
+                 onLoadedMetadata={(e) => { if (!e.target.videoWidth) cantPlay(e.target); }} />
+        : (
+          <button type="button" onClick={() => { setCant(false); setPlaying(true); }} title="Play it here"
+                  style={{ ...box, position: 'relative', border: 0, padding: 0, cursor: 'pointer', overflow: 'hidden' }}>
+            {v.poster && <img src={v.poster} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }} />}
+            <span style={{ position: 'absolute', left: '50%', top: '50%', width: 44, height: 44, margin: '-22px 0 0 -22px', borderRadius: '50%', background: 'rgba(255,255,255,.9)', color: '#0a0a0a', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><Icon.play size={16} /></span>
+            {v.seconds > 0 && <span className="tnum" style={{ position: 'absolute', right: 6, bottom: 6, padding: '1px 6px', borderRadius: 2, fontSize: 11, background: 'rgba(0,0,0,.7)', color: '#fff' }}>{adClock(v.seconds)}</span>}
+          </button>
+        )}
+      {cant && !ready && <AdNote tone="warn">This browser can't play the phone's own file. It will play here once it's converted.</AdNote>}
+      {!ready && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+          <AdNote tone={v.state === 'failed' ? 'err' : null}>
+            {v.state === 'failed' ? `Couldn't convert it: ${v.error || 'no reason given'}` : 'Converting it so it plays anywhere. That takes a few minutes.'}
+          </AdNote>
+          {v.state === 'failed' && edit && <Button size="sm" onClick={() => onChange('POST', `${v.src}/retry`)}>Try again</Button>}
+        </div>
+      )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 2, marginTop: 4 }}>
+        <span style={{ fontSize: 12, color: 'var(--ink-4)', flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{label}</span>
+        <Button size="sm" variant="ghost" icon={<Icon.globe size={12} />} title="Copy the brand's link to this video" onClick={copy} />
+        <Button size="sm" variant="ghost" icon={<Icon.download size={12} />} title="Download the phone's own file" onClick={() => { window.location.href = v.original; }} />
+        {edit && <Button size="sm" variant="ghost" icon={<Icon.edit size={12} />} title="Change the caption" onClick={() => onChange('caption', v)} />}
+        {edit && <Button size="sm" variant="ghost" icon={<Icon.trash size={12} />} title="Remove this video" onClick={() => onChange('DELETE', v.src)} />}
+      </div>
+    </div>
+  );
+};
 
 // Phone photos are 5 MB and up: this is plenty for a report.
 const adShrink = async (file) => {
@@ -614,27 +669,77 @@ const adShrink = async (file) => {
   return out;
 };
 
+// One piece of a video, with how much of it has gone so far.
+const adSendPiece = (url, blob, onSent) => new Promise((done, fail) => {
+  const x = new XMLHttpRequest();
+  x.upload.onprogress = (e) => { if (e.lengthComputable) onSent(e.loaded); };
+  x.onload = () => {
+    let body = {};
+    try { body = JSON.parse(x.responseText); } catch (e) { /* not JSON */ }
+    done({ status: x.status, body });
+  };
+  x.onerror = () => fail(new Error('network'));
+  x.open('POST', url);
+  x.setRequestHeader('Content-Type', 'application/octet-stream');
+  x.send(blob);
+});
+
+// A phone video is 25 MB and up, more than one request can carry: it goes up
+// in pieces, each passed straight on to storage. The server says where to
+// carry on from, so a dropped piece is just sent again.
+const AD_VIDEO_MAX = 2 * 1024 ** 3;
+const adSendVideo = async (booking, file, caption, onProgress) => {
+  const { upload, piece } = await adCall('POST', '/api/ads/videos', { booking, name: file.name, size: file.size, caption });
+  let at = 0;
+  let misses = 0;
+  for (;;) {
+    let got = null;
+    try {
+      got = await adSendPiece(`/api/ads/videos/uploads/${upload}?offset=${at}`, file.slice(at, at + piece),
+        (n) => onProgress(Math.min(1, (at + n) / file.size)));
+    } catch (e) { got = null; }
+    if (got && got.body.done) return got.body.videos;
+    if (got && got.status === 200) { at = got.body.received; misses = 0; continue; }
+    if (got && got.status === 404) throw new Error(got.body.detail || 'That upload has expired. Add the video again.');
+    if (got && typeof got.body.received === 'number') at = got.body.received;
+    if (got && ![409, 502, 503, 504].includes(got.status)) throw new Error(got.body.detail || `The upload stopped (${got.status}).`);
+    if (++misses > 5) throw new Error('The connection kept dropping. Try again on better Wi-Fi.');
+    await new Promise((d) => setTimeout(d, 1000 * misses));
+  }
+};
+
 const AdProof = ({ id }) => {
   const { user } = useAuth();
   const edit = can(user, 'ads.edit');
   const [got, setGot] = React.useState(null);
   const [error, setError] = React.useState('');
   const [busy, setBusy] = React.useState(false);
+  const [caption, setCaption] = React.useState('');
+  const [sending, setSending] = React.useState(null);         // {name, done} while a video goes up
   const file = React.useRef(null);
+  const clip = React.useRef(null);
   const base = `/api/ads/bookings/${encodeURIComponent(id)}/proof`;
 
   const load = React.useCallback(async () => {
     try { setGot(await adCall('GET', base)); setError(''); } catch (e) { setError(e.message); }
   }, [base]);
   React.useEffect(() => { load(); }, [load]);
+  // While a video converts, look again now and then.
+  const converting = !!(got && got.videos.some((v) => v.state === 'waiting' || v.state === 'converting'));
+  React.useEffect(() => {
+    if (!converting) return undefined;
+    const t = setInterval(load, 10000);
+    return () => clearInterval(t);
+  }, [converting, load]);
 
   const addPhotos = async (files) => {
     setBusy(true);
     try {
       for (const f of files) {
-        const r = await fetch(`/api/ads/photos?booking=${encodeURIComponent(id)}`, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: await adShrink(f) });
+        const r = await fetch(`/api/ads/photos?booking=${encodeURIComponent(id)}&caption=${encodeURIComponent(caption)}`, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: await adShrink(f) });
         if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'That photo couldn\'t be added.');
       }
+      setCaption('');
       showToast(files.length === 1 ? 'Photo added' : `${files.length} photos added`, 'ok');
     } catch (e) {
       showToast(e.name === 'InvalidStateError' ? 'That file isn\'t a photo this browser can read.' : e.message, 'err');
@@ -646,6 +751,33 @@ const AdProof = ({ id }) => {
   const removePhoto = async (p) => {
     if (!window.confirm('Remove this photo?')) return;
     try { await adCall('DELETE', p.src); load(); } catch (e) { showToast(e.message, 'err'); }
+  };
+  const addVideos = async (files) => {
+    const big = files.find((f) => f.size > AD_VIDEO_MAX);
+    if (big) { showToast(`${big.name} is over 2 GB. Send a shorter one.`, 'err'); return; }
+    try {
+      for (const f of files) {
+        setSending({ name: f.name, done: 0 });
+        await adSendVideo(id, f, caption, (done) => setSending({ name: f.name, done }));
+      }
+      setCaption('');
+      showToast(files.length === 1 ? 'Video added. It\'s being converted so it plays anywhere.' : `${files.length} videos added`, 'ok');
+    } catch (e) {
+      showToast(e.message, 'err');
+    } finally {
+      setSending(null);
+      load();
+    }
+  };
+  const editCaption = async (thing) => {
+    const text = window.prompt('Caption: when and where it was taken', thing.caption || '');
+    if (text === null) return;
+    try { await adCall('PATCH', thing.src, { caption: text }); load(); } catch (e) { showToast(e.message, 'err'); }
+  };
+  const changeVideo = async (what, arg) => {
+    if (what === 'caption') { editCaption(arg); return; }
+    if (what === 'DELETE' && !window.confirm('Remove this video? The brand\'s link to it stops working.')) return;
+    try { await adCall(what, arg, what === 'POST' ? {} : undefined); load(); } catch (e) { showToast(e.message, 'err'); }
   };
 
   const b = got && got.booking;
@@ -684,15 +816,37 @@ const AdProof = ({ id }) => {
                 <AdTable head={['Screen', 'Days', 'Plays', 'On screen']} rows={r.screens.map((s) => [s.name, s.days, s.plays.toLocaleString('en-GB'), adLong(s.seconds)])} />
               </React.Fragment>
             )}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 }}>
-              <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: 'var(--ink-0)', flex: 1 }}>Photos</h2>
-              {edit && <Button size="sm" icon={<Icon.plus size={12} />} disabled={busy} onClick={() => file.current.click()}>{busy ? 'Adding…' : 'Add photos'}</Button>}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+              <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: 'var(--ink-0)', flex: 1 }}>Photos and videos</h2>
+              {edit && <Button size="sm" icon={<Icon.plus size={12} />} disabled={busy || !!sending} onClick={() => file.current.click()}>{busy ? 'Adding…' : 'Add photos'}</Button>}
+              {edit && <Button size="sm" icon={<Icon.video size={12} />} disabled={busy || !!sending} onClick={() => clip.current.click()}>Add video</Button>}
               <input ref={file} type="file" accept="image/*" multiple style={{ display: 'none' }}
                      onChange={(e) => { const f = [...e.target.files]; e.target.value = ''; if (f.length) addPhotos(f); }} />
+              <input ref={clip} type="file" accept="video/*,.mov,.mp4,.m4v" multiple style={{ display: 'none' }}
+                     onChange={(e) => { const f = [...e.target.files]; e.target.value = ''; if (f.length) addVideos(f); }} />
             </div>
-            {got.photos.length
-              ? <AdPictures pics={got.photos} onRemove={edit ? removePhoto : null} />
-              : <AdNote>Photos of the screens in store go in the brand's report.</AdNote>}
+            {edit && (
+              <AdLabel label="Caption for what you add next">
+                <input style={adBox} value={caption} maxLength={160} disabled={busy || !!sending}
+                       placeholder="When and where it was taken, e.g. Mon 15 Dec, 2 pm, by the entrance"
+                       onChange={(e) => setCaption(e.target.value)} />
+              </AdLabel>
+            )}
+            {sending && (
+              <Card padding={12}>
+                <AdNote>Sending {sending.name}: {Math.round(sending.done * 100)}%. Keep this page open until it's done.</AdNote>
+                <div style={{ height: 4, background: 'var(--ink-8)', borderRadius: 2, marginTop: 8, overflow: 'hidden' }}>
+                  <div style={{ height: '100%', width: `${Math.round(sending.done * 100)}%`, background: 'var(--accent)', transition: 'width .2s' }} />
+                </div>
+              </Card>
+            )}
+            {got.photos.length > 0 && <AdPictures pics={got.photos} zone={got.zone} onRemove={edit ? removePhoto : null} onCaption={edit ? editCaption : null} />}
+            {got.videos.length > 0 && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 12 }}>
+                {got.videos.map((v) => <AdVideo key={v.id} v={v} zone={got.zone} edit={edit} onChange={changeVideo} />)}
+              </div>
+            )}
+            {!got.photos.length && !got.videos.length && <AdNote>Photos and videos of the screens in store go in the brand's report.</AdNote>}
             <AdNote>Counted from what each screen reports it's playing. Time a screen is off or offline isn't counted, and neither is today's last couple of minutes.</AdNote>
           </React.Fragment>
         )}

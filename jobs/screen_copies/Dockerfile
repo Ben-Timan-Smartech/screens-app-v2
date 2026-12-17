@@ -26,6 +26,7 @@ COPY media_copies.py   /app/media_copies.py
 COPY stitched_loop.py  /app/stitched_loop.py
 COPY jobs/screen_copies/main.py /app/main.py
 COPY jobs/screen_copies/loop_job.py /app/loop_job.py
+COPY jobs/screen_copies/proof_video_job.py /app/proof_video_job.py
 
 ENV SCREEN_COPIES_RECIPE=/app/video-recipe.json
 CMD ["python", "-u", "main.py"]
