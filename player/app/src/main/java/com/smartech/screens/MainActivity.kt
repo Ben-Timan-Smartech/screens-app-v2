@@ -230,11 +230,15 @@ class MainActivity : ComponentActivity() {
         // Background safety net. The watchdog samples ExoPlayer every
         // 30 s; if playback is stuck (frozen position while we think
         // we're playing, stuck buffering, or an unrecovered error) it
-        // escalates through prepare() → refreshPlaylist() → activity
+        // escalates through a re-seek → queue rebuild → activity
         // restart. Zero-cost when playback is healthy.
         watchdog = com.smartech.screens.player.PlaybackWatchdog(
             player = controller.player,
-            onKick = { repo.refreshPlaylist() },
+            // REBUILD rung. Was repo.refreshPlaylist(), which on a 304 (the
+            // usual case) re-published the same revision, so the player saw
+            // nothing new and kept its stuck queue. restartPlayer() re-applies
+            // the cached playlist with a bumped revision, forcing a rebuild.
+            onKick = { repo.restartPlayer() },
             onRestart = { repo.scheduleSelfRestart() },
             isOnSplash = { controller.isOnSplash() },
             // v0.1.76: stuck-on-splash recovery. If a screen sits on the

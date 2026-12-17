@@ -2184,6 +2184,18 @@ class PlayerRepository(
         }
     }
 
+    /** Splash downloads use their own client. The shared one has a 60 s
+     *  callTimeout, which cut a splash off mid-file on slow store Wi-Fi and
+     *  burned one of the [MAX_SPLASH_ATTEMPTS]. Same limits as VideoCache:
+     *  a dead socket still fails on connect/read, a slow one is let finish. */
+    private val splashHttp: okhttp3.OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .build()
+    }
+
     /**
      * Resolve the per-screen splash. Downloads to `<filesDir>/splash/<hash>.mp4`
      * when the URL changes. Setting [_remoteSplashFile] to null tells the
@@ -2238,7 +2250,7 @@ class PlayerRepository(
                 val have = if (partial.exists()) partial.length() else 0L
                 val reqB = Request.Builder().url(absUrl)
                 if (have > 0L) reqB.header("Range", "bytes=$have-")
-                httpClient.newCall(reqB.build()).execute().use { r ->
+                splashHttp.newCall(reqB.build()).execute().use { r ->
                     if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
                     val body = r.body ?: throw IllegalStateException("Empty splash body")
                     val append = have > 0L && r.code == 206

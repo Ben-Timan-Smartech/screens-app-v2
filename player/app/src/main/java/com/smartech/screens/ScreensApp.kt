@@ -65,8 +65,10 @@ class ScreensApp : Application() {
         repository.updater = updater
         updater.start()
 
-        runCatching { HeartbeatWorker.schedule(this) }
-            .onFailure { Log.e("ScreensApp", "HeartbeatWorker schedule failed", it) }
+        // The WorkManager heartbeat was an empty job; stop it on screens
+        // that still have it queued. The real heartbeat runs in-app.
+        runCatching { HeartbeatWorker.cancel(this) }
+            .onFailure { Log.e("ScreensApp", "HeartbeatWorker cancel failed", it) }
 
         // Boot-time URL maintenance. Two jobs:
         //

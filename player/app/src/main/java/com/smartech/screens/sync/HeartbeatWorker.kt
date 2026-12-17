@@ -37,6 +37,15 @@ class HeartbeatWorker(
     companion object {
         private const val UNIQUE_NAME = "screens.heartbeat"
 
+        /** The worker's body has been commented out for a long time, so it
+         *  only woke the box every 15 minutes to do nothing. The in-app
+         *  heartbeat loop in PlayerRepository does the real work. Called at
+         *  startup to clear the job already enqueued on existing screens
+         *  (KEEP policy means it survives app updates otherwise). */
+        fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_NAME)
+        }
+
         fun schedule(context: Context) {
             val work = PeriodicWorkRequestBuilder<HeartbeatWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(
