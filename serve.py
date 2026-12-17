@@ -3756,6 +3756,43 @@ def _clean_prices(raw) -> dict:
     return out
 
 
+def _player_prices(raw) -> dict | None:
+    """Prices as the player can read them: numbers only, under the keys it
+    knows. Anything else is left out, because one price the player can't read
+    makes it ignore the whole playlist (v0.2.29 reads family products too)."""
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for k in _PRICE_KEYS:
+        v = raw.get(k)
+        if isinstance(v, bool) or v is None:
+            continue
+        try:
+            n = float(str(v).replace(",", "").strip()) if isinstance(v, str) else float(v)
+        except (TypeError, ValueError):
+            continue
+        if 0 < n < 1e7:
+            out[k] = round(n, 2)
+    return out or None
+
+
+def _player_products(products) -> list | None:
+    """A family video's products, each with only fields the player reads in
+    the types it expects."""
+    out = []
+    for p in products if isinstance(products, list) else []:
+        if not isinstance(p, dict):
+            continue
+        q = {k: p[k] for k in ("product", "sku", "description", "descriptionLong", "packshotUrl")
+             if isinstance(p.get(k), str)}
+        prices = _player_prices(p.get("prices"))
+        if prices:
+            q["prices"] = prices
+        if q.get("product"):
+            out.append(q)
+    return out or None
+
+
 def _with_manual_prices(card: dict, path: str) -> dict:
     mp = _manual_prices.get(path) if path else None
     if not mp:
@@ -4686,18 +4723,18 @@ def _product_card_for(item: dict, city: str | None = None, now: float | None = N
                 card["description"] = v["description"]
             if v.get("descriptionLong"):
                 card["descriptionLong"] = v["descriptionLong"]
-            if v.get("prices"):
-                card["prices"] = v["prices"]
+            if _player_prices(v.get("prices")):
+                card["prices"] = _player_prices(v.get("prices"))
             # v0.2.26: a photo a screen can't load isn't sent, and nor is the
             # brand logo for a video that has a product photo at all: the
             # player shows the logo only in place of a photo that failed.
             if v.get("packshotUrl") and _photo_usable(v["packshotUrl"]) is not False:
                 card["packshotUrl"] = v["packshotUrl"]
-            if v.get("products"):
+            if _player_products(v.get("products")):
                 card["products"] = [                  # v0.2.8: multi-product cycle
                     p if not p.get("packshotUrl") or _photo_usable(p["packshotUrl"]) is not False
                     else {k: x for k, x in p.items() if k != "packshotUrl"}
-                    for p in v["products"]
+                    for p in _player_products(v.get("products"))
                 ]
             has_photo = bool(v.get("packshotUrl")) or any(p.get("packshotUrl") for p in v.get("products") or [])
             blogo = logos.get((v.get("brand") or "").lower())

@@ -324,5 +324,27 @@ class TheCmsForm(Isolated):
             self.assertEqual(status, 400)
 
 
+class WhatPlayersCanRead(unittest.TestCase):
+    """v0.2.29 players read a family video's products: one price they can't
+    read would make them ignore the whole playlist."""
+
+    def test_prices_are_numbers_only(self):
+        self.assertEqual(serve._player_prices({"usd": "1,299.99", "gbp": 549, "eur": "n/a", "cad": True,
+                                               "romeEur": 0, "xyz": 5}),
+                         {"usd": 1299.99, "gbp": 549.0})
+        self.assertIsNone(serve._player_prices("549"))
+        self.assertIsNone(serve._player_prices({"usd": None}))
+
+    def test_products_keep_only_what_the_player_reads(self):
+        got = serve._player_products([
+            {"product": "One", "sku": "A1", "prices": {"usd": "29.99"}, "extra": {"x": 1}, "description": 5},
+            {"product": None, "prices": {"usd": 1}},
+            "junk",
+            {"product": "Two", "prices": {"usd": "free"}},
+        ])
+        self.assertEqual(got, [{"product": "One", "sku": "A1", "prices": {"usd": 29.99}}, {"product": "Two"}])
+        self.assertIsNone(serve._player_products(None))
+
+
 if __name__ == "__main__":
     unittest.main()
