@@ -3921,11 +3921,16 @@ def _nth_sunday(y: int, m: int, n: int) -> int:
 
 def _city_today(city: str, now: float | None = None) -> str:
     """Today's date (YYYY-MM-DD) in a store city."""
+    return _city_local(city, now).date().isoformat()
+
+
+def _city_local(city: str, now: float | None = None):
+    """The time on the clock in a store city, as a datetime."""
     import datetime as _dt
     now = time.time() if now is None else now
     try:
         from zoneinfo import ZoneInfo
-        return _dt.datetime.fromtimestamp(now, ZoneInfo(_CITY_ZONES[city])).date().isoformat()
+        return _dt.datetime.fromtimestamp(now, ZoneInfo(_CITY_ZONES[city]))
     except Exception:
         pass
     # No time zone database: the cities' own summer-time rules.
@@ -3941,7 +3946,7 @@ def _city_today(city: str, now: float | None = None) -> str:
         end = _dt.datetime(y, 10, _last_sunday(y, 10), 1, tzinfo=_dt.timezone.utc)
     if start <= utc < end:
         off += 1
-    return (utc + _dt.timedelta(hours=off)).date().isoformat()
+    return utc + _dt.timedelta(hours=off)
 
 
 def _promo_active(e: dict, now: float | None = None) -> bool:
@@ -4518,11 +4523,17 @@ def _ads_note_playing(device_id: str, report: dict) -> None:
             for p in _ads["placements"]:
                 live = _ads["live"].get(p["id"])
                 if live and item == advertising.item_id(live["loop"]):
+                    local = _city_local(p["city"], report["receivedAt"])
+                    hours = p.get("hours")
+                    if not advertising.is_open(hours, local.hour * 60 + local.minute):
+                        break                          # the store is shut: nobody is watching
                     meta = _screens.get(device_id) or {}
-                    found = (p["id"], _city_today(p["city"], report["receivedAt"]), device_id,
+                    found = (p["id"], local.date().isoformat(), device_id,
                              meta.get("name") or device_id,
                              {"key": live["loop"], **_ads["loops"][live["loop"]]}, list(live["keys"]))
+                    opening = advertising.say_hours(hours)
     if found:
+        _ad_proof.opening(found[0], found[1], opening)
         _ad_proof.playing(*found, at / 1000, report["receivedAt"])
     else:
         _ad_proof.stopped(device_id)
@@ -11457,10 +11468,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         today = _city_today(p["city"])
         until = min(b["endDate"], today)
         days = [(d, _ad_proof.day(p["id"], d)) for d in advertising.days_between(b["startDate"], until)]
+        def clock(ts: float) -> str:
+            return _city_local(p["city"], ts).strftime("%H:%M")
         if kind == ".csv":
             name = re.sub(r"[^A-Za-z0-9]+", "-", f"{b['brand']} {p['name']} proof of play").strip("-") + ".csv"
-            self._ads_bytes(advertising.booking_csv(b, days).encode("utf-8"), "text/csv; charset=utf-8", name); return
-        report = advertising.booking_report(b, days)
+            self._ads_bytes(advertising.booking_csv(b, days, clock).encode("utf-8"), "text/csv; charset=utf-8", name); return
+        report = advertising.booking_report(b, days, today, clock)
         photos = self._ads_photos(b["id"])
         if kind == ".html":
             pics = [{"src": x["src"], "caption": x.get("caption") or _ads_when(x["at"], _CITY_ZONES[p["city"]])}

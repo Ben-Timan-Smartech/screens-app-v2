@@ -200,15 +200,58 @@ class Proof(unittest.TestCase):
             for t in range(0, 121, 20):
                 self.report(t % 60, 1000 + t, screen)
         days = [(d, self.p.day("holt", d)) for d in ads.days_between("2026-12-14", "2026-12-15")]
-        got = ads.booking_report({"id": "ps"}, days)
+        clock = lambda ts: f"t{ts}"
+        got = ads.booking_report({"id": "ps"}, days, "2026-12-15", clock)
         self.assertEqual((got["plays"], got["seconds"], got["share"], got["daysPlayed"]), (4, 60, 25.0, 1))
         self.assertEqual([(s["name"], s["plays"]) for s in got["screens"]], [("TV1", 2), ("TV2", 2)])
-        self.assertEqual(got["days"][1], {"date": "2026-12-15", "plays": 0, "seconds": 0, "screens": 0, "share": None})
+        self.assertEqual((got["days"][0]["each"], got["days"][0]["from"], got["days"][0]["to"]),
+                         ({"plays": 2, "seconds": 30}, "t1020", "t1120"))
+        self.assertEqual(got["days"][1], {"date": "2026-12-15", "plays": 0, "seconds": 0, "screens": 0, "share": None,
+                                          "each": None, "partial": True, "from": None, "to": None, "hours": ""})
+        self.assertEqual((got["each"], got["eachSoFar"], got["hours"]), ({"plays": 2, "seconds": 30}, False, None))
 
-        lines = ads.booking_csv({"id": "ps", "brand": "=HYPERLINK(1)"}, days).splitlines()
-        self.assertEqual(lines[0].lstrip("﻿"), "Date,Screen,Brand,Plays,Minutes on screen")
-        self.assertEqual(lines[1], "2026-12-14,TV1,'=HYPERLINK(1),2,0.5")
+        lines = ads.booking_csv({"id": "ps", "brand": "=HYPERLINK(1)"}, days, clock).splitlines()
+        self.assertEqual(lines[0].lstrip("\ufeff"), "Date,Screen,Brand,Plays,Minutes on screen,On from,On until,Opening hours")
+        self.assertEqual(lines[1], "2026-12-14,TV1,'=HYPERLINK(1),2,0.5,t1020,t1120,all day")
         self.assertEqual(len(lines), 3)
+
+    def test_a_day_is_one_screen_not_all_of_them_added_up(self):
+        """12 screens on a 4-minute loop for 12 hours: 180 plays a day each,
+        not 2,160, and today (still going) doesn't drag the average down."""
+        def day(screens, laps):
+            return {"screens": {f"tv{i}": {"name": f"TV{i}", "plays": {"ps": laps, "house": 3 * laps},
+                                           "seconds": {"ps": 60 * laps, "house": 180 * laps}} for i in range(screens)}}
+        days = [("2026-12-14", {**day(12, 180), "hours": "10:00 to 22:00"}), ("2026-12-15", day(12, 10))]
+        got = ads.booking_report({"id": "ps"}, days, "2026-12-15")
+        self.assertEqual(got["each"], {"plays": 180, "seconds": 3 * 3600})
+        self.assertEqual(got["plays"], 12 * 190)
+        self.assertEqual(got["screens"][0]["each"], {"plays": 180, "seconds": 3 * 3600})
+        self.assertEqual(got["hours"], {"text": "10:00 to 22:00", "from": "2026-12-14", "always": False})
+        page = ads.booking_html(booking(), "Holt columns", got, [], "2026-12-15")
+        for words in ("plays a day, on each screen", "3 h 00 min", "2,280", "15 December 2026 (so far)",
+                      "From 14 December 2026, only time the store is open (10:00 to 22:00, local time) is counted."):
+            self.assertIn(words, page)
+
+    def test_only_today_so_far(self):
+        got = ads.booking_report({"id": "ps"}, [("2026-12-14", {"screens": {"tv1": {"plays": {"ps": 4}, "seconds": {"ps": 120}}}})],
+                                 "2026-12-14")
+        self.assertEqual((got["each"], got["eachSoFar"]), ({"plays": 4, "seconds": 120}, True))
+        self.assertIn("plays so far today, on each screen", ads.booking_html(booking(), "Holt", got, [], "2026-12-14"))
+
+    def test_opening_hours(self):
+        self.assertIsNone(ads.clean_hours(None))
+        self.assertEqual(ads.clean_hours({"open": "10:00", "close": "21:30"}), {"open": "10:00", "close": "21:30"})
+        for bad in ({"open": "10:00"}, {"open": "21:00", "close": "10:00"}, {"open": "25:00", "close": "26:00"}, "all day"):
+            with self.subTest(bad), self.assertRaises(ads.AdError):
+                ads.clean_hours(bad)
+        h = {"open": "10:00", "close": "21:00"}
+        self.assertEqual([ads.is_open(h, m) for m in (599, 600, 1259, 1260)], [False, True, True, False])
+        self.assertTrue(ads.is_open(None, 0))
+        self.p.opening("holt", "2026-12-14", "10:00 to 21:00")
+        self.assertEqual(self.p.day("holt", "2026-12-14")["hours"], "10:00 to 21:00")
+        self.assertEqual(len(self.p.to_save()), 1)
+        self.p.opening("holt", "2026-12-14", "10:00 to 21:00")
+        self.assertEqual(self.p.to_save(), [])
 
     def test_the_printed_report_is_safe(self):
         b = booking("<script>alert(1)</script>")
@@ -603,6 +646,22 @@ class Server(unittest.TestCase):
         self.assertIn(f"{self.today},Holt tv1,PlayStation,", out.decode("utf-8-sig"))
         r, out = self.req("GET", f"/api/ads/bookings/{bid}/proof.html")
         self.assertIn("PlayStation at Holt columns", out.decode())
+
+    def test_nothing_counts_while_the_store_is_shut(self):
+        self.on_air()
+        local = serve._city_local("TOR", self.now)
+        shut = {"open": "23:00", "close": "23:30"} if local.hour < 12 else {"open": "00:00", "close": "00:30"}
+        self.ok("PATCH", "/api/ads/placements/holt-columns", {"hours": shut})
+        self.assertEqual(self.place()["hours"], shut)
+        item = serve._per_screen["tv1"]["items"][0]["id"]
+        for t in (0, 20, 40):
+            serve._ads_note_playing("tv1", {"itemId": item, "positionMs": t * 1000, "state": "playing", "receivedAt": self.now + t})
+        self.assertEqual(serve._ad_proof.day("holt-columns", self.today)["screens"], {})
+        self.ok("PATCH", "/api/ads/placements/holt-columns", {"hours": None})
+        for t in (60, 80):
+            serve._ads_note_playing("tv1", {"itemId": item, "positionMs": t * 1000, "state": "playing", "receivedAt": self.now + t})
+        self.assertIn("tv1", serve._ad_proof.day("holt-columns", self.today)["screens"])
+        self.assertEqual(self.req("PATCH", "/api/ads/placements/holt-columns", {"hours": {"open": "21:00", "close": "10:00"}})[0].status, 400)
 
     def test_other_content_is_not_counted(self):
         self.on_air()

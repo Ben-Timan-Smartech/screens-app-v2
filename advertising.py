@@ -114,7 +114,37 @@ def clean_placement(body: dict, cities) -> dict:
     if "house" in body:
         h = body["house"] if isinstance(body["house"], dict) else {}
         out["house"] = {"brand": _text(h.get("brand"), 60) or "tm:rw", "videos": clean_videos(h.get("videos") or [])}
+    if "hours" in body:
+        out["hours"] = clean_hours(body["hours"])
     return out
+
+
+def _minute(v) -> int | None:
+    m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", str(v or ""))
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def clean_hours(raw) -> dict | None:
+    """When the store is open, {"open": "HH:MM", "close": "HH:MM"} in its own
+    city's time, or None for "count all day"."""
+    if not raw:
+        return None
+    h = raw if isinstance(raw, dict) else {}
+    a, b = _minute(h.get("open")), _minute(h.get("close"))
+    if a is None or b is None:
+        raise AdError("Give the opening and closing times, like 10:00 and 21:00.")
+    if b <= a:
+        raise AdError("The store has to open before it closes.")
+    return {"open": h["open"], "close": h["close"]}
+
+
+def is_open(hours: dict | None, minute: int) -> bool:
+    """Whether `minute` (since midnight, in the store's city) is in opening hours."""
+    return not hours or _minute(hours["open"]) <= minute < _minute(hours["close"])
+
+
+def say_hours(hours: dict | None) -> str:
+    return f"{hours['open']} to {hours['close']}" if hours else ""
 
 
 def clean_booking(body: dict) -> dict:
@@ -389,6 +419,14 @@ class Proof:
                 rec["seconds"] = round(rec.get("seconds", 0) + now - before[0], 1)
             self._dirty.add((placement, date))
 
+    def opening(self, placement: str, date: str, hours: str) -> None:
+        """Which opening hours `date` was counted in ("" for all day)."""
+        with self._lock:
+            rec = self.day(placement, date)
+            if rec.get("hours", "") != hours:
+                rec["hours"] = hours
+                self._dirty.add((placement, date))
+
     def picture(self, placement: str, date: str, name: str, now: float) -> None:
         with self._lock:
             self.day(placement, date).setdefault("pictures", []).append({"name": name, "at": round(now)})
@@ -407,14 +445,26 @@ def days_between(first: str, last: str) -> list[str]:
     return [(a + dt.timedelta(days=i)).isoformat() for i in range((b - a).days + 1)] if a and b else []
 
 
-def booking_report(booking: dict, days: list[tuple[str, dict]]) -> dict:
-    """How a booking did. `days`: [(date, Proof.day record)]."""
+def _each(plays: float, seconds: float, n: int) -> dict | None:
+    return {"plays": round(plays / n), "seconds": round(seconds / n)} if n else None
+
+
+def booking_report(booking: dict, days: list[tuple[str, dict]], today: str = "", clock=None) -> dict:
+    """How a booking did. `days`: [(date, Proof.day record)]. `today` is still
+    going, so it's left out of the per-screen averages. `clock(ts)` gives a
+    time of day in the placement's city, like "09:45".
+
+    Every screen counts on its own, so "plays" and "seconds" add all the
+    screens up; "each" is one screen's day.
+    """
     key = booking["id"]
     by_day, by_screen = [], {}
     all_seconds = 0.0
+    whole = [0, 0.0, 0]                                   # plays, seconds, screen-days, over whole days
     for date, rec in days:
         plays = seconds = total = 0
-        on = 0
+        on, first, last = 0, None, None
+        partial = date == today
         for sid, s in (rec.get("screens") or {}).items():
             mine = s.get("seconds", {}).get(key, 0)
             total += sum(s.get("seconds", {}).values())
@@ -422,28 +472,49 @@ def booking_report(booking: dict, days: list[tuple[str, dict]]) -> dict:
                 continue
             n = s.get("plays", {}).get(key, 0)
             plays, seconds, on = plays + n, seconds + mine, on + 1
-            t = by_screen.setdefault(sid, {"name": s.get("name") or sid, "plays": 0, "seconds": 0, "days": 0})
+            if s.get("first"):
+                first = min(first or s["first"], s["first"])
+            if s.get("last"):
+                last = max(last or s["last"], s["last"])
+            t = by_screen.setdefault(sid, {"name": s.get("name") or sid, "plays": 0, "seconds": 0, "days": 0,
+                                           "whole": [0, 0.0, 0]})
             t["name"] = s.get("name") or t["name"]
             t["plays"] += n
             t["seconds"] += mine
             t["days"] += 1
+            if not partial:
+                t["whole"] = [t["whole"][0] + n, t["whole"][1] + mine, t["whole"][2] + 1]
+        if not partial:
+            whole = [whole[0] + plays, whole[1] + seconds, whole[2] + on]
         all_seconds += total
         by_day.append({"date": date, "plays": plays, "seconds": round(seconds), "screens": on,
-                       "share": round(100 * seconds / total, 1) if total else None})
+                       "share": round(100 * seconds / total, 1) if total else None,
+                       "each": _each(plays, seconds, on), "partial": partial,
+                       "from": clock(first) if clock and first else None,
+                       "to": clock(last) if clock and last else None,
+                       "hours": rec.get("hours") or ""})
     seconds = sum(d["seconds"] for d in by_day)
+    counted = [d for d in by_day if d["hours"]]
+    so_far = not whole[2]
+    if so_far:                                            # only today so far: say what there is
+        whole = [sum(d["plays"] for d in by_day), seconds, sum(d["screens"] for d in by_day)]
     return {
         "plays": sum(d["plays"] for d in by_day), "seconds": seconds,
         "share": round(100 * seconds / all_seconds, 1) if all_seconds else None,
         "days": by_day, "daysPlayed": sum(1 for d in by_day if d["plays"]),
-        "screens": sorted(({**s, "seconds": round(s["seconds"])} for s in by_screen.values()),
-                          key=lambda s: s["name"]),
+        "each": _each(*whole), "eachSoFar": so_far,
+        "hours": {"text": counted[-1]["hours"], "from": counted[0]["date"],
+                  "always": len(counted) == len(by_day)} if counted else None,
+        "screens": sorted(({"name": s["name"], "plays": s["plays"], "seconds": round(s["seconds"]), "days": s["days"],
+                            "each": _each(*s["whole"]) or _each(s["plays"], s["seconds"], s["days"])}
+                           for s in by_screen.values()), key=lambda s: s["name"]),
     }
 
 
-def booking_csv(booking: dict, days: list[tuple[str, dict]]) -> str:
+def booking_csv(booking: dict, days: list[tuple[str, dict]], clock=None) -> str:
     out = io.StringIO()
     w = csv.writer(out, lineterminator="\r\n")
-    w.writerow(["Date", "Screen", "Brand", "Plays", "Minutes on screen"])
+    w.writerow(["Date", "Screen", "Brand", "Plays", "Minutes on screen", "On from", "On until", "Opening hours"])
     for date, rec in days:
         rows = [(s.get("name") or sid, s) for sid, s in (rec.get("screens") or {}).items()]
         for name, s in sorted(rows, key=lambda r: r[0]):
@@ -451,7 +522,9 @@ def booking_csv(booking: dict, days: list[tuple[str, dict]]) -> str:
             if sec:
                 # A leading = + - or @ would run as a formula in a spreadsheet.
                 cells = [("'" + c if c[:1] in "=+-@" else c) for c in (name, booking["brand"])]
-                w.writerow([date, *cells, s.get("plays", {}).get(booking["id"], 0), round(sec / 60, 1)])
+                when = [clock(s[k]) if clock and s.get(k) else "" for k in ("first", "last")]
+                w.writerow([date, *cells, s.get("plays", {}).get(booking["id"], 0), round(sec / 60, 1),
+                            *when, rec.get("hours") or "all day"])
     return "﻿" + out.getvalue()
 
 
@@ -511,24 +584,48 @@ def _dates(first: str, last: str) -> str:
 def booking_html(booking: dict, place: str, report: dict, pics: list[dict], until: str) -> str:
     e = html.escape
     title = f"{booking['brand']} at {place}"
-    sums = [(f"{report['plays']:,}", "plays"), (say_time(report["seconds"]), "on screen"),
-            (f"{len(report['screens'])}", "screen" if len(report["screens"]) == 1 else "screens")]
+    n = len(report["screens"])
+    each = report.get("each")
+    sums = []
+    if each:
+        day = "so far today" if report.get("eachSoFar") else "a day"
+        sums += [(f"{each['plays']:,}", f"plays {day}, on each screen"), (say_time(each["seconds"]), f"on screen {day}, each screen")]
+    sums += [(f"{n}", "screen" if n == 1 else "screens"), (f"{report['plays']:,}", "plays, all screens together")]
     if report["share"] is not None:
-        sums.append((f"{report['share']:g}%", f"of the loop ({booking['share']:g}% booked)"))
+        sums.append((f"{report['share']:g}%", f"of screen time ({booking['share']:g}% booked)"))
     body = [f"<p class=by>tm:rw proof of play</p><h1>{e(title)}</h1><p class=when>{e(_dates(booking['startDate'], booking['endDate']))}</p>"]
     if until < booking["endDate"]:
         body.append(f"<p class=by style='border:0;padding:0'>Still running. Figures up to {e(say_date(until))}.</p>")
-    body.append("<div class=sums>" + "".join(f"<div><b>{e(n)}</b><span>{e(t)}</span></div>" for n, t in sums) + "</div>")
-    body.append("<h2>Day by day</h2><table><tr><th>Date</th><th>Screens</th><th>Plays</th><th>Time on screen</th></tr>"
-                + "".join(f"<tr><td>{e(say_date(d['date']))}</td><td>{d['screens']}</td><td>{d['plays']:,}</td>"
-                          f"<td>{e(say_time(d['seconds']))}</td></tr>" for d in report["days"]) + "</table>")
+    body.append("<div class=sums>" + "".join(f"<div><b>{e(a)}</b><span>{e(b)}</span></div>" for a, b in sums) + "</div>")
+
+    def on(d):
+        return f"{d['from']} to {d['to']}" if d.get("from") and d.get("to") else ""
+
+    def per(d, k):
+        x = d.get("each")
+        return "" if not x else f"{x['plays']:,}" if k == "plays" else say_time(x["seconds"])
+
+    body.append("<h2>Day by day</h2><table><tr><th>Date</th><th>Screens on</th><th>Screens</th><th>Plays per screen</th>"
+                "<th>Time per screen</th><th>Plays, all screens</th></tr>"
+                + "".join(f"<tr><td>{e(say_date(d['date']))}{' (so far)' if d.get('partial') else ''}</td><td>{e(on(d))}</td>"
+                          f"<td>{d['screens']}</td><td>{per(d, 'plays')}</td><td>{e(per(d, 'seconds'))}</td>"
+                          f"<td>{d['plays']:,}</td></tr>" for d in report["days"]) + "</table>")
     if report["screens"]:
-        body.append("<h2>Screen by screen</h2><table><tr><th>Screen</th><th>Days</th><th>Plays</th><th>Time on screen</th></tr>"
-                    + "".join(f"<tr><td>{e(s['name'])}</td><td>{s['days']}</td><td>{s['plays']:,}</td>"
-                              f"<td>{e(say_time(s['seconds']))}</td></tr>" for s in report["screens"]) + "</table>")
+        body.append("<h2>Screen by screen</h2><table><tr><th>Screen</th><th>Days</th><th>Plays a day</th>"
+                    "<th>Time a day</th><th>Plays in all</th></tr>"
+                    + "".join(f"<tr><td>{e(s['name'])}</td><td>{s['days']}</td><td>{per(s, 'plays')}</td>"
+                              f"<td>{e(per(s, 'seconds'))}</td><td>{s['plays']:,}</td></tr>" for s in report["screens"])
+                    + "</table>")
     body.append(_pictures(pics))
-    body.append("<p class=how>Every screen reports what it is playing about every 20 seconds. A play is counted once the "
-                "screen has played past the middle of the video. Time when a screen was off or offline isn't counted.</p>")
+    how = ("Every screen reports what it is playing about every 20 seconds, and each screen is counted on its own. "
+           "A play is counted once the screen has played past the middle of the video. Time when a screen was off or "
+           "offline isn't counted. Figures per screen, and a day, are one screen's average over whole days; "
+           "all screens together adds them up.")
+    hours = report.get("hours")
+    if hours:
+        rule = f"nly time the store is open ({hours['text']}, local time) is counted."
+        how += f" O{rule}" if hours["always"] else f" From {say_date(hours['from'])}, o{rule}"
+    body.append(f"<p class=how>{e(how)}</p>")
     return _page(f"{title}: proof of play", "".join(body))
 
 

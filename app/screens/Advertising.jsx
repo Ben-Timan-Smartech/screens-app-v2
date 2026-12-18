@@ -307,8 +307,11 @@ const AdPlacementEditor = ({ data, placement, onClose, onSaved }) => {
       setBusy(false);
     }
   };
+  const hours = p.hours || { open: '', close: '' };
+  const setHours = (k, v) => set('hours', { ...hours, [k]: v });
   const save = () => run(placement ? 'PATCH' : 'POST', placement ? `/api/ads/placements/${placement.id}` : '/api/ads/placements',
-    { name: p.name, group: p.group, city: p.city, orientation: p.orientation, house: p.house }, 'Saved');
+    { name: p.name, group: p.group, city: p.city, orientation: p.orientation, house: p.house,
+      hours: hours.open || hours.close ? hours : null }, 'Saved');
   const unused = placement && !data.bookings.some((b) => b.placementId === placement.id);
 
   return (
@@ -343,7 +346,14 @@ const AdPlacementEditor = ({ data, placement, onClose, onSaved }) => {
         <AdLabel label="Our name in reports">
           <input style={adBox} value={p.house.brand} maxLength={60} onChange={(e) => set('house', { ...p.house, brand: e.target.value })} />
         </AdLabel>
+        <AdLabel label="Store opens">
+          <input type="time" style={adBox} value={hours.open} onChange={(e) => setHours('open', e.target.value)} />
+        </AdLabel>
+        <AdLabel label="Store closes">
+          <input type="time" style={adBox} value={hours.close} onChange={(e) => setHours('close', e.target.value)} />
+        </AdLabel>
       </div>
+      <AdNote>Proof of play only counts while the store is open, in its own time. Leave both empty to count all day.</AdNote>
       <div>
         <div style={{ fontSize: 12, color: 'var(--ink-3)', marginBottom: 6 }}>Our videos, for the part of the loop that isn't booked</div>
         <AdVideos videos={p.house.videos} onPick={() => setPicking(true)} />
@@ -669,19 +679,24 @@ const AdProof = ({ id }) => {
         {got && (
           <React.Fragment>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12 }}>
-              <StatCard label="Plays" value={r.plays.toLocaleString('en-GB')} />
-              <StatCard label="On screen" value={adLong(r.seconds)} />
+              <StatCard label={r.eachSoFar ? 'Plays per screen so far' : 'Plays a day, each screen'} value={r.each ? r.each.plays.toLocaleString('en-GB') : '0'} />
+              <StatCard label={r.eachSoFar ? 'Time per screen so far' : 'On screen a day, each screen'} value={r.each ? adLong(r.each.seconds) : '0 min'} />
               <StatCard label="Screens" value={r.screens.length} />
-              <StatCard label="Share of the loop" value={r.share == null ? '0%' : `${r.share}%`} sub={`${b.share}% booked`} />
+              <StatCard label="Plays, all screens" value={r.plays.toLocaleString('en-GB')} />
+              <StatCard label="Share of screen time" value={r.share == null ? '0%' : `${r.share}%`} sub={`${b.share}% booked`} />
             </div>
             <AdHeading>Day by day</AdHeading>
             {r.days.length
-              ? <AdTable head={['Date', 'Screens', 'Plays', 'On screen']} rows={[...r.days].reverse().map((d) => [adDay(d.date, true), d.screens, d.plays.toLocaleString('en-GB'), adLong(d.seconds)])} />
+              ? <AdTable head={['Date', 'Screens on', 'Screens', 'Plays per screen', 'Time per screen', 'Plays, all screens']}
+                         rows={[...r.days].reverse().map((d) => [`${adDay(d.date, true)}${d.partial ? ' (so far)' : ''}`,
+                           d.from && d.to ? `${d.from} to ${d.to}` : '', d.screens, d.each ? d.each.plays.toLocaleString('en-GB') : '',
+                           d.each ? adLong(d.each.seconds) : '', d.plays.toLocaleString('en-GB')])} />
               : <Card padding={16}><AdNote>It hasn't started yet.</AdNote></Card>}
             {r.screens.length > 0 && (
               <React.Fragment>
                 <AdHeading>Screen by screen</AdHeading>
-                <AdTable head={['Screen', 'Days', 'Plays', 'On screen']} rows={r.screens.map((s) => [s.name, s.days, s.plays.toLocaleString('en-GB'), adLong(s.seconds)])} />
+                <AdTable head={['Screen', 'Days', 'Plays a day', 'Time a day', 'Plays in all']}
+                         rows={r.screens.map((s) => [s.name, s.days, s.each.plays.toLocaleString('en-GB'), adLong(s.each.seconds), s.plays.toLocaleString('en-GB')])} />
               </React.Fragment>
             )}
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 }}>
@@ -693,7 +708,7 @@ const AdProof = ({ id }) => {
             {got.photos.length
               ? <AdPictures pics={got.photos} onRemove={edit ? removePhoto : null} />
               : <AdNote>Photos of the screens in store go in the brand's report.</AdNote>}
-            <AdNote>Counted from what each screen reports it's playing. Time a screen is off or offline isn't counted, and neither is today's last couple of minutes.</AdNote>
+            <AdNote>Counted from what each screen reports it's playing, each screen on its own. Per screen and a day figures are one screen's average over whole days; all screens adds them up. Time a screen is off or offline isn't counted, and neither is today's last couple of minutes.{r.hours ? ` ${r.hours.always ? 'Only' : `From ${adDay(r.hours.from, true)}, only`} time the store is open (${r.hours.text}) is counted.` : ' Set the store\'s opening hours on the placement to count only those.'}</AdNote>
           </React.Fragment>
         )}
       </AdPage>

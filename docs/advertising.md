@@ -46,6 +46,17 @@ It's counted from what each screen says it's playing, every 20 seconds or so. Ti
 screen is off or offline isn't counted. It's what the player reports, not a picture
 of the glass, which is why the photos are there.
 
+Each screen is counted on its own. The headline figures are **one screen's day**:
+plays and time on screen a day, averaged over whole days (today is left out until
+it's over). "All screens" adds the screens up, so 12 screens showing a brand for
+3 hours is 36 hours, which is why it isn't the headline. Each day also shows when
+the first screen came on and the last went off.
+
+Set the store's **opening hours** on the placement (Store opens, Store closes, in the
+store's own time). Then nothing played while the store is shut is counted, such as
+a screen left on overnight. Days counted before the hours were set say so in the
+report.
+
 For the billboard it's the hours Creator was running our page, with a picture an hour
 from the Mac that drives it.
 
