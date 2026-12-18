@@ -171,6 +171,8 @@ In proxy mode with a London bucket, add about $0.02/GB for crossing regions. Clo
 
 The CMS also runs this job to stitch one advertising loop, by setting `AD_LOOP_SPEC` (see `loop_job.py` and `docs/advertising.md`). It then makes that loop and stops, without looking at Drive. The CMS starts it with its own service account, which needs to be allowed to run the job with overrides.
 
+In the same way, `AD_PROOF_VIDEO_SPEC` converts one video filmed in store for a brand's proof of play (`proof_video_job.py`): the phone's file in `ad_proof/<key>/` becomes `video.mp4` and `poster.jpg` beside it. It only ever reads and writes under `ad_proof/`.
+
 After a change to this folder or `stitched_loop.py` is merged, point the job at the new image, or it carries on running the old one:
 
 ```powershell

@@ -213,12 +213,11 @@ def put_json(name: str, obj: dict, metadata: dict | None = None,
         raise GcsError(status, resp.decode("utf-8", "replace"))
 
 
-def upload_file(path: str, name: str, content_type: str, cache_control: str,
-                bucket_name: Optional[str] = None, chunk: int = 16 * 1024 * 1024) -> None:
-    """Resumable upload in chunks, so a big copy never sits in memory twice
-    and a dropped connection costs one chunk."""
+def start_upload(name: str, content_type: str, size: int, cache_control: str,
+                 bucket_name: Optional[str] = None) -> str:
+    """Begin a resumable upload of `size` bytes. Returns the session address
+    the pieces go to (it stands for the upload: keep it on the server)."""
     b = bucket_name or bucket()
-    size = os.path.getsize(path)
     meta = json.dumps({"name": name, "contentType": content_type, "cacheControl": cache_control}).encode()
     status, headers, resp = _request(
         "POST", f"{GCS}/upload/storage/v1/b/{b}/o?uploadType=resumable", body=meta,
@@ -227,6 +226,34 @@ def upload_file(path: str, name: str, content_type: str, cache_control: str,
     session = headers.get("Location") or headers.get("location")
     if status != 200 or not session:
         raise GcsError(status, resp.decode("utf-8", "replace"))
+    return session
+
+
+def send_piece(session: str, data: bytes, offset: int, size: int) -> int:
+    """Send bytes `offset`.. of a resumable upload. Every piece but the last
+    must be a multiple of 256 KiB. Returns how many bytes Cloud Storage now
+    holds, which can be fewer than were sent: carry on from there. Equal to
+    `size` once the object is made."""
+    end = offset + len(data) - 1
+    status, headers, resp = _request("PUT", session, body=data, timeout=300,
+                                     headers={"Content-Range": f"bytes {offset}-{end}/{size}"})
+    if status in (200, 201):
+        return size
+    if status != 308:
+        raise GcsError(status, resp.decode("utf-8", "replace"))
+    got = headers.get("Range") or headers.get("range") or ""     # "bytes=0-N", or none yet
+    try:
+        return int(got.rsplit("-", 1)[1]) + 1 if got else 0
+    except (IndexError, ValueError):
+        raise GcsError(status, f"unexpected Range {got!r}") from None
+
+
+def upload_file(path: str, name: str, content_type: str, cache_control: str,
+                bucket_name: Optional[str] = None, chunk: int = 16 * 1024 * 1024) -> None:
+    """Resumable upload in chunks, so a big copy never sits in memory twice
+    and a dropped connection costs one chunk."""
+    size = os.path.getsize(path)
+    session = start_upload(name, content_type, size, cache_control, bucket_name)
     with open(path, "rb") as f:
         offset = 0
         while offset < size or size == 0:

@@ -46,7 +46,7 @@ def default_data() -> dict:
             "city": "TOR", "orientation": "portrait", "paused": False,
             "house": {"brand": "tm:rw", "videos": []},
         }],
-        "bookings": [], "loops": {}, "live": {}, "photos": [],
+        "bookings": [], "loops": {}, "live": {}, "photos": [], "videos": [],
     }
 
 
@@ -402,6 +402,53 @@ class Proof:
             return out
 
 
+# --- videos filmed in store -------------------------------------------------------
+# Staff film the screens on their phones. The upload goes to the media bucket
+# under ad_proof/<key>/, where key is random: the bucket lets anyone read an
+# object they can name, and the brand's link is /proof/<key>.mp4. The
+# screen-copies job (jobs/screen_copies/proof_video_job.py) makes a copy that
+# plays anywhere, beside it.
+
+VIDEO_TYPES = {"mov": "video/quicktime", "mp4": "video/mp4", "m4v": "video/mp4", "3gp": "video/3gpp",
+               "webm": "video/webm"}
+VIDEO_MAX_BYTES = 2 * 1024 ** 3
+VIDEO_PARTS = {"video": "video.mp4", "poster": "poster.jpg", "result": "result.json"}
+
+
+def caption(v) -> str:
+    return _text(v, 160)
+
+
+def video_ext(name) -> str | None:
+    """The upload's extension, if it's a video we take."""
+    ext = str(name or "").rsplit(".", 1)[-1].lower() if "." in str(name or "") else ""
+    return ext if ext in VIDEO_TYPES else None
+
+
+def proof_object(video: dict, part: str) -> str:
+    """Where one piece of a proof video is kept in the bucket."""
+    name = f"original.{video['ext']}" if part == "original" else VIDEO_PARTS[part]
+    return f"ad_proof/{video['key']}/{name}"
+
+
+def clean_video_result(raw) -> dict | None:
+    """The converter's record (result.json), or None if it makes no sense."""
+    if not isinstance(raw, dict) or raw.get("state") not in ("ready", "failed"):
+        return None
+    if raw["state"] == "failed":
+        return {"state": "failed", "run": raw.get("run"), "error": str(raw.get("error") or "It didn't work.")[:400]}
+    ints = [raw.get(k) for k in ("bytes", "width", "height")]
+    seconds = raw.get("seconds")
+    if (not all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in ints)
+            or not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not seconds > 0):
+        return None
+    out = {"state": "ready", "run": raw.get("run"), "mp4Bytes": raw["bytes"], "width": raw["width"],
+           "height": raw["height"], "seconds": round(float(seconds), 2), "poster": raw.get("poster") is True}
+    if isinstance(raw.get("filmedAt"), int) and not isinstance(raw["filmedAt"], bool) and raw["filmedAt"] > 0:
+        out["filmedAt"] = raw["filmedAt"]
+    return out
+
+
 def days_between(first: str, last: str) -> list[str]:
     a, b = parse_date(first), parse_date(last)
     return [(a + dt.timedelta(days=i)).isoformat() for i in range((b - a).days + 1)] if a and b else []
@@ -483,6 +530,7 @@ th,td{text-align:right;padding:7px 0 7px 16px;border-bottom:1px solid #e3e3e3}th
 th{font-size:13px;color:#555;font-weight:400}tr{break-inside:avoid}
 .pics{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
 figure{margin:0;break-inside:avoid}img{width:100%;display:block;border:1px solid #e3e3e3}figcaption{font-size:13px;color:#555;padding-top:4px}
+.vid{position:relative;display:block;color:#0a0a0a}.vid img{max-height:340px;object-fit:contain;background:#0a0a0a}.vid i{position:absolute;left:50%;top:50%;width:56px;height:56px;margin:-28px 0 0 -28px;border-radius:50%;background:rgba(255,255,255,.9)}.vid i:after{content:"";position:absolute;left:22px;top:17px;border:11px solid transparent;border-left:17px solid #0a0a0a;border-right:0}.vid b{display:flex;align-items:center;justify-content:center;height:200px;background:#f2f2f2;font-weight:400;color:#555}.link{font-size:12px;color:#555;word-break:break-all}
 .how{color:#555;font-size:13px;margin-top:40px}
 button{font:inherit;padding:8px 16px;border:1px solid #0a0a0a;background:#fff;cursor:pointer;margin-bottom:28px}
 @media print{button{display:none}main{padding:0}@page{margin:16mm}}
@@ -504,11 +552,33 @@ def _pictures(pics: list[dict]) -> str:
         for p in pics) + "</div>")
 
 
+def _videos(vids: list[dict]) -> str:
+    """Filmed in store: a still that links to the video, and the link written
+    out, so a printed copy still says where to watch it."""
+    if not vids:
+        return ""
+    out = []
+    for v in vids:
+        link = html.escape(v["link"], quote=True)
+        still = f'<img src="{html.escape(v["poster"], quote=True)}" alt="">' if v.get("poster") else "<b>Video</b>"
+        long = f" ({say_clock(v['seconds'])})" if v.get("seconds") else ""
+        out.append(f'<figure><a class=vid href="{link}">{still}<i></i></a><figcaption>{html.escape(v["caption"])}<br>'
+                   f'<a href="{link}">Watch the video{long}</a><br><span class=link>{html.escape(v["link"])}</span>'
+                   f'</figcaption></figure>')
+    return "<h2>Filmed in store</h2><div class=pics>" + "".join(out) + "</div>"
+
+
+def say_clock(seconds: float) -> str:
+    s = round(seconds)
+    return f"{s // 60}:{s % 60:02d}"
+
+
 def _dates(first: str, last: str) -> str:
     return say_date(first) if first == last else f"{say_date(first)} to {say_date(last)}"
 
 
-def booking_html(booking: dict, place: str, report: dict, pics: list[dict], until: str) -> str:
+def booking_html(booking: dict, place: str, report: dict, pics: list[dict], until: str,
+                 vids: list[dict] = ()) -> str:
     e = html.escape
     title = f"{booking['brand']} at {place}"
     sums = [(f"{report['plays']:,}", "plays"), (say_time(report["seconds"]), "on screen"),
@@ -527,6 +597,7 @@ def booking_html(booking: dict, place: str, report: dict, pics: list[dict], unti
                     + "".join(f"<tr><td>{e(s['name'])}</td><td>{s['days']}</td><td>{s['plays']:,}</td>"
                               f"<td>{e(say_time(s['seconds']))}</td></tr>" for s in report["screens"]) + "</table>")
     body.append(_pictures(pics))
+    body.append(_videos(list(vids)))
     body.append("<p class=how>Every screen reports what it is playing about every 20 seconds. A play is counted once the "
                 "screen has played past the middle of the video. Time when a screen was off or offline isn't counted.</p>")
     return _page(f"{title}: proof of play", "".join(body))
