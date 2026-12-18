@@ -746,8 +746,10 @@ const DriveSyncTab = () => {
 
   // v0.1.68: re-scan a single brand folder + merge. Faster than a full
   // sync when only one brand's content changed.
+  // 18/12/2026: allowed while a scan is running. The server queues it and
+  // runs it as soon as that scan ends (it used to be dropped).
   const refreshFolder = async () => {
-    if (!folderBrand || folderBusy || info?.running) return;
+    if (!folderBrand || folderBusy) return;
     setFolderBusy(true);
     try {
       const r = await fetch('/api/library/refresh-folder', {
@@ -756,7 +758,10 @@ const DriveSyncTab = () => {
         body: JSON.stringify({ brand: folderBrand }),
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      showToast(`Refreshing '${folderBrand}' folder…`, 'info');
+      const d = await r.json().catch(() => ({}));
+      showToast(d.afterCurrent
+        ? `'${folderBrand}' will be refreshed as soon as the scan that's running finishes`
+        : `Refreshing '${folderBrand}' folder…`, 'info');
     } catch (e) {
       showToast(`Folder refresh failed: ${e.message}`, 'err');
     } finally {
@@ -882,7 +887,9 @@ const DriveSyncTab = () => {
             sync when only one brand's content changed. */}
         <SettingsRow
           label="Refresh one folder"
-          sub="Re-scan a single brand's folder and merge it in — skips the full-tree walk.">
+          sub={info?.queuedBrands?.length
+            ? `Waiting to refresh: ${info.queuedBrands.join(', ')}`
+            : "Re-scan a single brand's folder and merge it in — skips the full-tree walk."}>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <select
               value={folderBrand}
@@ -900,7 +907,7 @@ const DriveSyncTab = () => {
             <Button
               variant="secondary" size="sm"
               icon={<Icon.sync size={12} />}
-              disabled={!folderBrand || folderBusy || running}
+              disabled={!folderBrand || folderBusy}
               onClick={refreshFolder}>
               {folderBusy ? 'Refreshing…' : 'Refresh folder'}
             </Button>

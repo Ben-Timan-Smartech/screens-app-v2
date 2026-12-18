@@ -6085,6 +6085,9 @@ _sync_state: dict = {
     "progressCurrent": None,    # int — folders processed so far this run
     "progressTotal":   None,    # int — total folders in this run
     "progressLabel":   None,    # str — current brand folder name
+    # 18/12/2026: one-brand refreshes asked for while a scan was running.
+    # They run straight after it, in order, instead of being dropped.
+    "queuedBrands":    [],
 }
 
 _PROGRESS_RE = re.compile(r"^PROGRESS:\s+(\d+)/(\d+)\s+(.*)$")
@@ -6102,6 +6105,51 @@ def _library_digest() -> str | None:
 
 def run_library_scan(force_full: bool = False, only_brand: str | None = None,
                      auto: bool = False) -> dict:
+    """Run a library scan now, or queue it (see _run_library_scan_once).
+
+    18/12/2026: a one-brand refresh (`only_brand`) asked for while another
+    scan is running is queued and runs as soon as that scan ends, so
+    "Refresh folder" and "Look again now" are never silently dropped. The
+    hand-over keeps `running` true throughout, so a page waiting for the
+    refresh can't mistake the end of the first scan for its own. Any other
+    scan asked for while one is running is skipped, as before.
+
+    Returns the result of the scan this call asked for, or
+    {"ok": True, "queued": True} when it was queued."""
+    with _SYNC_LOCK:
+        if _sync_state["running"]:
+            if only_brand:
+                queue = _sync_state["queuedBrands"]
+                if only_brand.lower() not in {b.lower() for b in queue}:
+                    queue.append(only_brand)
+                print(f"[sync] run_library_scan: busy, queued folder refresh {only_brand!r}",
+                      file=sys.stderr, flush=True)
+                return {"ok": True, "queued": True}
+            print("[sync] run_library_scan: already running — skip", file=sys.stderr, flush=True)
+            return {"ok": False, "error": "already running"}
+        _sync_state["running"] = True
+    result, next_brand = _run_library_scan_once(force_full, only_brand, auto)
+    while next_brand:
+        _, next_brand = _run_library_scan_once(True, next_brand, False)
+    return result
+
+
+def _end_scan_locked() -> str | None:
+    """Call with _SYNC_LOCK held when a scan ends. Hands over to the next
+    queued one-brand refresh (returning its brand, `running` stays true)
+    or marks the scanner idle (returning None)."""
+    _sync_state["progressCurrent"] = None
+    _sync_state["progressTotal"] = None
+    _sync_state["progressLabel"] = None
+    queue = _sync_state["queuedBrands"]
+    if queue:
+        return queue.pop(0)
+    _sync_state["running"] = False
+    return None
+
+
+def _run_library_scan_once(force_full: bool, only_brand: str | None,
+                           auto: bool) -> tuple[dict, str | None]:
     """Synchronously re-run scan-videos.py. Streams progress lines into
     _sync_state so the Drive Sync UI can render a live count.
 
@@ -6117,18 +6165,19 @@ def run_library_scan(force_full: bool = False, only_brand: str | None = None,
 
     v0.1.68: pass `only_brand` to re-scan just one brand folder and
     merge it into the existing library (CMS "Refresh this folder").
+
+    The caller has set `running`. Returns (result, the next queued brand
+    to refresh or None); see run_library_scan.
     """
     with _SYNC_LOCK:
-        if _sync_state["running"]:
-            print("[sync] run_library_scan: already running — skip", file=sys.stderr, flush=True)
-            return {"ok": False, "error": "already running"}
-        _sync_state["running"] = True
         _sync_state["progressCurrent"] = None
         _sync_state["progressTotal"] = None
         _sync_state["progressLabel"] = None
         failed_before = _sync_state["lastSuccess"] is False
     digest_before = _library_digest()
     tail: list[str] = []        # last few lines for error reporting
+    ended = False               # _end_scan_locked has run for this scan
+    next_brand: str | None = None
     try:
         scan_script = PROJECT / "scan-videos.py"
         print(f"[sync] launching {scan_script} (force_full={force_full}, only_brand={only_brand!r})", file=sys.stderr, flush=True)
@@ -6213,10 +6262,8 @@ def run_library_scan(force_full: bool = False, only_brand: str | None = None,
             _sync_state["lastSuccess"] = ok
             _sync_state["lastCount"] = count
             _sync_state["lastError"] = err
-            _sync_state["running"] = False
-            _sync_state["progressCurrent"] = None
-            _sync_state["progressTotal"] = None
-            _sync_state["progressLabel"] = None
+            next_brand = _end_scan_locked()
+            ended = True
         changed = _library_digest() != digest_before
         if ok:
             print(f"[sync] scan-videos.py OK - {count} videos"
@@ -6238,23 +6285,21 @@ def run_library_scan(force_full: bool = False, only_brand: str | None = None,
                     icon="warning",
                     tone="err",
                 )
-        return {"ok": ok, "count": count, "error": err}
+        return {"ok": ok, "count": count, "error": err}, next_brand
     except Exception as e:
         with _SYNC_LOCK:
-            _sync_state["running"] = False
             _sync_state["lastSuccess"] = False
             _sync_state["lastError"] = str(e)
             _sync_state["lastRunAt"] = time.time()
-            _sync_state["progressCurrent"] = None
-            _sync_state["progressTotal"] = None
-            _sync_state["progressLabel"] = None
+            if not ended:
+                next_brand = _end_scan_locked()
         _log_activity(
             kind="sync",
             text=f"Drive sync errored: {e}",
             icon="warning",
             tone="err",
         )
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": str(e)}, next_brand
 
 
 def _trigger_initial_sync_if_needed() -> None:
@@ -8352,6 +8397,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # Sync metadata for the Drive Sync settings tab.
             with _SYNC_LOCK:
                 state = dict(_sync_state)
+                state["queuedBrands"] = list(_sync_state["queuedBrands"])
             # Library file mtime as a fallback "last refreshed" indicator —
             # useful when the server has just started and lastRunAt is None.
             try:
@@ -9632,6 +9678,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if not brand:
                 self._send_json({"error": "missing_brand"}, status=400); return
             _reset_tmrw_caches()   # the brand's tm:rw videos may have changed too
+            with _SYNC_LOCK:
+                after_current = bool(_sync_state["running"])
+            # Runs now, or straight after a scan that's already running
+            # (run_library_scan queues it).
             threading.Thread(
                 target=run_library_scan,
                 kwargs={"force_full": True, "only_brand": brand},
@@ -9639,10 +9689,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             ).start()
             _log_activity(
                 kind="sync",
-                text=f"Refreshing folder '{brand}'",
+                text=(f"Refreshing folder '{brand}' after the scan that's running" if after_current
+                      else f"Refreshing folder '{brand}'"),
                 icon="sync",
             )
-            self._send_json({"ok": True, "queued": True, "brand": brand})
+            self._send_json({"ok": True, "queued": True, "afterCurrent": after_current, "brand": brand})
             return
 
         # ── Custom stores (v0.1.38) ──────────────────────────────

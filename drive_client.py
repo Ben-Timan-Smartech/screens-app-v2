@@ -198,6 +198,140 @@ def list_videos_recursive(folder_id: str) -> list[dict]:
     return out
 
 
+# ── Batched tree walk (18/12/2026) ───────────────────────────────────
+#
+# list_videos_recursive above costs one files.list call per folder. The
+# service account isn't a member of the Smartech shared drive, so the
+# whole-drive query below is refused (403 teamDriveMembershipRequired) and
+# every scan fell back to it: 623 brand folders plus their subfolders, one
+# by one, about 13 minutes a scan. walk_media_trees asks about up to
+# WALK_BATCH folders per call ("'a' in parents or 'b' in parents ..."),
+# which needs only the folder-level access we already have.
+
+WALK_BATCH = max(1, int(os.environ.get("SCREENS_DRIVE_WALK_BATCH") or 40))
+SKIPPED_FOLDER_NAMES = frozenset({"old", "_old", "archive", "raw"})
+_FOLDER_MIME = "application/vnd.google-apps.folder"
+_MEDIA_LIST_FIELDS = (
+    "nextPageToken, files(id,name,size,mimeType,parents,md5Checksum,"
+    "videoMediaMetadata(width,height,durationMillis),"
+    "imageMediaMetadata(width,height))"
+)
+
+
+def _list_children_of(svc, parent_ids: list[str]) -> list[dict]:
+    """Every folder, video and still directly inside any of `parent_ids`,
+    across all pages. Same filter and fields as list_videos_recursive."""
+    parents = " or ".join(f"'{p}' in parents" for p in parent_ids)
+    q = (
+        f"({parents}) and trashed=false and "
+        f"(mimeType='{_FOLDER_MIME}' or "
+        f"mimeType contains 'video/' or "
+        f"mimeType contains 'image/')"
+    )
+    out: list[dict] = []
+    page_token: Optional[str] = None
+    while True:
+        resp = svc.files().list(
+            q=q,
+            fields=_MEDIA_LIST_FIELDS,
+            pageSize=1000,
+            pageToken=page_token,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute(num_retries=3)
+        out.extend(resp.get("files", []))
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            return out
+
+
+def _list_children_safe(svc, parent_ids: list[str]) -> tuple[list[dict], list[str]]:
+    """_list_children_of, but a failing batch is split in half and retried,
+    so one bad folder (or a query Drive finds too long) only costs that
+    folder. Returns (items, folder ids that still failed on their own)."""
+    try:
+        return _list_children_of(svc, parent_ids), []
+    except Exception as e:
+        if len(parent_ids) == 1:
+            print(f"[walk] folder {parent_ids[0]}: Drive API error: {e}", flush=True)
+            return [], list(parent_ids)
+        mid = len(parent_ids) // 2
+        left, left_failed = _list_children_safe(svc, parent_ids[:mid])
+        right, right_failed = _list_children_safe(svc, parent_ids[mid:])
+        return left + right, left_failed + right_failed
+
+
+def walk_media_trees(
+    roots: dict[str, str],
+    on_root_done=None,
+    batch_size: Optional[int] = None,
+) -> tuple[dict[str, list[dict]], set[str]]:
+    """Playable media under several folder trees at once.
+
+    `roots` maps a root folder id to a key (scan-videos passes each brand
+    folder's id and the brand id). Walks breadth-first, level by level,
+    asking about up to `batch_size` folders per call. Skips folders named
+    old / _old / archive / raw, and keeps only files with a known media
+    extension, exactly like list_videos_recursive.
+
+    Each returned file carries "_walkRank": the order the old one-folder-
+    at-a-time walk would have reached it in (shallower folders first, then
+    the order Drive listed them). scan-videos uses it to break ties between
+    files with the same name, so their library ids don't swap.
+
+    `on_root_done(key)` is called once a key's whole tree has been listed.
+    Returns ({key: [file, ...]}, keys whose tree hit a Drive error). Like
+    the old walker, a key with an error should be skipped as a whole.
+    """
+    from collections import deque
+
+    svc = _get_service()
+    size = batch_size or WALK_BATCH
+    owner: dict[str, str] = {}
+    folder_rank: dict[str, tuple] = {}
+    pending: dict[str, int] = {}
+    files: dict[str, list[dict]] = {}
+    failed: set[str] = set()
+    queue: deque[str] = deque()
+    for folder_id, key in roots.items():
+        owner[folder_id] = key
+        folder_rank[folder_id] = ()
+        pending[key] = pending.get(key, 0) + 1
+        files.setdefault(key, [])
+        queue.append(folder_id)
+
+    while queue:
+        batch = [queue.popleft() for _ in range(min(size, len(queue)))]
+        in_batch = set(batch)
+        items, bad = _list_children_safe(svc, batch)
+        for folder_id in bad:
+            failed.add(owner[folder_id])
+        child_count: dict[str, int] = {}
+        for item in items:
+            parent = next((p for p in item.get("parents") or [] if p in in_batch), None)
+            if parent is None:
+                continue
+            key = owner[parent]
+            n = child_count.get(parent, 0)
+            child_count[parent] = n + 1
+            rank = folder_rank[parent] + (n,)
+            if item.get("mimeType") == _FOLDER_MIME:
+                if item.get("name", "").lower() in SKIPPED_FOLDER_NAMES:
+                    continue
+                owner[item["id"]] = key
+                folder_rank[item["id"]] = rank
+                pending[key] += 1
+                queue.append(item["id"])
+            elif item.get("name", "").lower().endswith(_MEDIA_EXTS):
+                files[key].append({**item, "_walkRank": (len(rank),) + rank})
+        for folder_id in batch:
+            key = owner[folder_id]
+            pending[key] -= 1
+            if pending[key] == 0 and on_root_done is not None:
+                on_root_done(key)
+    return files, failed
+
+
 def list_files_in(folder_id: str) -> list[dict]:
     """Direct video files in folder_id (no recursion). Used for splashes."""
     svc = _get_service()
