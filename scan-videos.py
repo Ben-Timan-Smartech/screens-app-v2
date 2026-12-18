@@ -573,6 +573,26 @@ def discover_brands_drive(root_id: str) -> list[dict]:
     return out
 
 
+def _previous_positions() -> dict[tuple[str, str], int]:
+    """{(brand id, Drive file id): N} for every "<brand id>-<N>" entry in
+    the library.json on disk. collect_videos_drive sorts files with the
+    same name by it, so a scan never swaps two same-named files' ids."""
+    try:
+        lib = json.loads(LIBRARY_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[tuple[str, str], int] = {}
+    for v in lib.get("videos") or []:
+        url = v.get("mediaUrl") or ""
+        brand_id, _, n = str(v.get("id") or "").rpartition("-")
+        if not (brand_id and n.isdigit() and url.startswith("/media/")):
+            continue
+        drive_id = urllib.parse.unquote(url[len("/media/"):])
+        if "/" not in drive_id:
+            out[(brand_id, drive_id)] = int(n)
+    return out
+
+
 def collect_videos_drive() -> list[dict]:
     """Drive-API equivalent of collect_videos().
 
@@ -589,19 +609,38 @@ def collect_videos_drive() -> list[dict]:
         return []
     out: list[dict] = []
     total = len(BRANDS)
-    for idx, brand in enumerate(BRANDS, 1):
+    by_brand_id = {b["id"]: b for b in BRANDS}
+    roots = {b["_drive_id"]: b["id"] for b in BRANDS if b.get("_drive_id")}
+
+    # 18/12/2026: one Drive call per batch of folders, not per folder
+    # (drive_client.walk_media_trees). A brand counts as done once its
+    # whole tree is listed; the trees finish in no particular order.
+    done = 0
+
+    def _brand_done(brand_id: str) -> None:
+        nonlocal done
+        done += 1
         # PROGRESS: tag is parsed by serve.py to drive the Drive Sync card.
-        print(f"PROGRESS: {idx}/{total} {brand['name']}", flush=True)
-        folder_id = brand.get("_drive_id")
-        if not folder_id:
+        print(f"PROGRESS: {done}/{total} {by_brand_id[brand_id]['name']}", flush=True)
+
+    files_by_brand, failed = drive_client.walk_media_trees(roots, on_root_done=_brand_done)
+    prev_pos = _previous_positions()
+
+    for brand in BRANDS:
+        if not brand.get("_drive_id"):
             continue
-        try:
-            files = drive_client.list_videos_recursive(folder_id)
-        except Exception as e:
-            print(f"[skip] {brand['folder']} — Drive API error: {e}")
+        if brand["id"] in failed:
+            print(f"[skip] {brand['folder']} — Drive API error")
             continue
-        # Stable order so re-runs produce the same library.json.
-        files.sort(key=lambda f: f.get("name", "").lower())
+        files = files_by_brand.get(brand["id"], [])
+        # Stable order so re-runs produce the same library.json. Ids are
+        # positions in this order, so files with the same name keep the
+        # order they had last scan, then the order the walk reached them.
+        files.sort(key=lambda f: (
+            f.get("name", "").lower(),
+            prev_pos.get((brand["id"], f.get("id")), float("inf")),
+            f.get("_walkRank", ()),
+        ))
 
         for file_idx, f in enumerate(files):
             name = f.get("name", "")
@@ -857,10 +896,8 @@ def collect_videos_drive_v2(brands_id: str) -> tuple[list[dict] | None, list[dic
             print(
                 "[broad-query] Drive returned 403 'teamDriveMembershipRequired' — the "
                 "service account isn't a member of the shared drive. "
-                "Falling back to the v1 recursive walker (slower but works "
-                "with folder-level Viewer access). To restore the fast path: "
-                "add the service-account email as a member of the shared "
-                "drive (Drive > shared drive > Manage members > Add member).",
+                "Using the batched folder walk instead, which works with "
+                "folder-level Viewer access.",
                 flush=True,
             )
         else:
@@ -1270,7 +1307,7 @@ def main():
         if videos is None:
             videos, used_inventory = collect_videos_drive_v2(DRIVE_BRANDS_FOLDER_ID)
             if videos is None:
-                print("[broad-query] falling back to recursive walker", flush=True)
+                print("[broad-query] falling back to the batched folder walk", flush=True)
                 BRANDS.extend(discover_brands_drive(DRIVE_BRANDS_FOLDER_ID))
                 print(f"Discovered {len(BRANDS)} brand folders via Drive API")
                 videos = collect_videos_drive()
