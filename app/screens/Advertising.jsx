@@ -50,9 +50,9 @@ const AD_DARK = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23
 
 const AdColours = () => (
   <style>{[
-    '.ad-c0{background:var(--ink-3)}',
-    ...AD_LIGHT.map((c, i) => `.ad-c${i + 1}{background:${c}}`),
-    ...AD_DARK.map((c, i) => `[data-theme="dark"] .ad-c${i + 1}{background:${c}}`),
+    '.scr .ad-c0{background:var(--ink-3)}',         // .scr: or the app's button reset wins
+    ...AD_LIGHT.map((c, i) => `.scr .ad-c${i + 1}{background:${c}}`),
+    ...AD_DARK.map((c, i) => `[data-theme="dark"] .scr .ad-c${i + 1}{background:${c}}`),
   ].join('')}</style>
 );
 
@@ -81,16 +81,32 @@ const adBox = {
   background: 'var(--ink-10)', border: 'var(--border-strong)', color: 'var(--ink-1)', colorScheme: 'inherit',
 };
 
-// Who plays when in a loop, and what share each brand really gets.
-const AdLoop = ({ plan, bookings }) => (
+// Who plays when in a loop, and what share each brand really gets. While it's
+// being watched, `at` is how far in it is and pressing a brand jumps to it.
+const AdLoop = ({ plan, bookings, at, onSeek }) => {
+  const Slot = onSeek ? 'button' : 'div';
+  return (
   <div>
-    <div style={{ display: 'flex', gap: 2, height: 16 }} role="img"
+    <div style={{ position: 'relative', display: 'flex', gap: 2, height: 16 }} role={onSeek ? 'group' : 'img'}
          aria-label={`The loop in order: ${plan.slots.map((s) => s.brand).join(', ')}`}>
       {plan.slots.map((s, i) => (
-        <div key={i} className={adColour(bookings, s.key, s.brand)}
+        <Slot key={i} className={adColour(bookings, s.key, s.brand)}
              title={`${s.brand}, ${adClock(s.start)} to ${adClock(s.start + s.seconds)}`}
-             style={{ flex: `${s.seconds} 0 0`, minWidth: 0, borderRadius: 2 }} />
+             {...(onSeek ? {
+               type: 'button', 'aria-label': `Play ${s.brand} from ${adClock(s.start)}`,
+               onClick: (e) => {
+                 const box = e.currentTarget.getBoundingClientRect();
+                 onSeek(s.start + (e.detail ? s.seconds * (e.clientX - box.left) / box.width : 0));
+               },
+             } : {})}
+             style={{ flex: `${s.seconds} 0 0`, minWidth: 0, padding: 0, border: 'none', borderRadius: 2, cursor: onSeek ? 'pointer' : undefined }} />
       ))}
+      {at != null && (
+        <div aria-hidden="true" style={{
+          position: 'absolute', top: -4, bottom: -4, left: `${Math.min(100, 100 * at / plan.seconds)}%`, width: 2, marginLeft: -1,
+          background: 'var(--ink-0)', boxShadow: '0 0 0 1px var(--ink-10)', pointerEvents: 'none',
+        }} />
+      )}
     </div>
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 18px', marginTop: 8 }}>
       {plan.brands.map((b) => (
@@ -105,11 +121,23 @@ const AdLoop = ({ plan, bookings }) => (
       <div className="tnum" style={{ fontSize: 12, color: 'var(--ink-4)' }}>Loop {adClock(plan.seconds)}</div>
     </div>
   </div>
-);
+  );
+};
+
+const adDialogs = [];                             // the ones open now: Escape closes the top one
 
 const AdModal = ({ title, width = 620, onClose, children, footer, keepOpen }) => {
+  const me = React.useRef({}).current;
   React.useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape' && !keepOpen) onClose(); };
+    adDialogs.push(me);
+    return () => { adDialogs.splice(adDialogs.indexOf(me), 1); };
+  }, []);
+  React.useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== 'Escape' || keepOpen || adDialogs[adDialogs.length - 1] !== me) return;
+      e.stopImmediatePropagation();
+      onClose();
+    };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose, keepOpen]);
@@ -128,17 +156,114 @@ const AdModal = ({ title, width = 620, onClose, children, footer, keepOpen }) =>
           <Button variant="ghost" size="sm" icon={<Icon.close size={14} />} onClick={onClose} title="Close" />
         </div>
         <div style={{ padding: 18, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>{children}</div>
-        <div style={{ padding: '12px 18px', borderTop: 'var(--border)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>{footer}</div>
+        {footer && <div style={{ padding: '12px 18px', borderTop: 'var(--border)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>{footer}</div>}
       </div>
     </div>
   );
 };
 
+// ── Watching ─────────────────────────────────────────────────
+
+// Videos come straight from storage, not through the CMS server.
+const adSrc = (url) => url.startsWith('/media/') ? `${url}${url.includes('?') ? '&' : '?'}via=bucket` : url;
+
+// What to play to watch a day's loop: the finished video or, until it's made,
+// the brands' own videos in the same order.
+const adLoopClips = (day) => day.loop && day.loop.url ? [{ url: day.loop.url, start: 0 }] : day.plan.slots;
+
+// Plays `clips` ({ url, start?, title? }) one after another, round and round.
+// `plan` is the loop they make up, if they make one.
+const AdWatch = ({ title, clips, plan, bookings, tall, onClose }) => {
+  const el = React.useRef(null);
+  const from = React.useRef(0);                   // how far into the next clip to start
+  const [n, setN] = React.useState(0);
+  const [at, setAt] = React.useState(0);
+  const [failed, setFailed] = React.useState(false);
+  const clip = clips[n];
+  const starts = (i) => clips[i].start || 0;
+
+  const go = (i, seconds) => {
+    from.current = seconds;
+    if (clips[i].url === clip.url) {
+      el.current.currentTime = seconds;
+      el.current.play().catch(() => {});
+    }
+    setN(i);
+  };
+  const seek = (t) => {
+    const i = clips.reduce((last, c, k) => starts(k) <= t ? k : last, 0);
+    go(i, t - starts(i));
+  };
+  const now = plan && (plan.slots.filter((s) => s.start <= at).pop() || plan.slots[0]);
+  const line = plan ? `${now.brand}, ${adClock(Math.floor(at))} of ${adClock(plan.seconds)}`
+    : clips.length > 1 ? `${n + 1} of ${clips.length}: ${clip.title || 'video'}`
+    : clip.title !== title ? clip.title : '';
+
+  return (
+    <AdModal title={title} width={tall ? 440 : 780} onClose={onClose} footer={
+      failed ? <AdNote tone="err">This video won't play here.</AdNote>
+        : line && <div className="tnum" style={{ fontSize: 13, color: 'var(--ink-1)', overflowWrap: 'anywhere' }}>{line}</div>
+    }>
+      <video ref={el} src={adSrc(clip.url)} autoPlay muted playsInline controls loop={clips.length === 1}
+             onLoadedMetadata={() => { setFailed(false); if (from.current) el.current.currentTime = from.current; }}
+             onTimeUpdate={() => setAt(starts(n) + el.current.currentTime)}
+             onEnded={() => go((n + 1) % clips.length, 0)}
+             onError={() => setFailed(true)}
+             style={{
+               display: 'block', margin: '0 auto', flexShrink: 0, maxWidth: '100%', background: '#000', borderRadius: 4,
+               ...(tall ? { height: 'min(58vh, 640px)', aspectRatio: '9 / 16' } : { width: '100%', aspectRatio: '16 / 9' }),
+             }} />
+      {plan && <AdLoop plan={plan} bookings={bookings} at={at} onSeek={seek} />}
+    </AdModal>
+  );
+};
+
+// A still from the first clip. Press it to watch.
+const AdThumb = ({ clips, plan, bookings, title, tall, width, height }) => {
+  const box = React.useRef(null);
+  const [near, setNear] = React.useState(false);      // nothing's fetched until it's on screen
+  const [show, setShow] = React.useState(null);       // what it was when pressed: the page refreshes under it
+  React.useEffect(() => {
+    const seen = new IntersectionObserver(([e]) => { if (e.isIntersecting) { setNear(true); seen.disconnect(); } });
+    seen.observe(box.current);
+    return () => seen.disconnect();
+  }, []);
+  return (
+    <React.Fragment>
+      <button ref={box} type="button" title={`Watch ${title}`} aria-label={`Watch ${title}`} onClick={() => setShow({ clips, plan })}
+              style={{ position: 'relative', width, height, flexShrink: 0, padding: 0, border: 'var(--border)', borderRadius: 4, overflow: 'hidden', background: '#000', cursor: 'pointer' }}>
+        {near && (
+          <video src={`${adSrc(clips[0].url)}#t=3`} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true"
+                 style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', pointerEvents: 'none' }} />
+        )}
+        <span style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <span style={{ width: 22, height: 22, borderRadius: '50%', background: 'rgba(255,255,255,0.9)', color: '#141414', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <Icon.play size={10} />
+          </span>
+        </span>
+      </button>
+      {show && <AdWatch {...show} title={title} tall={tall} bookings={bookings} onClose={() => setShow(null)} />}
+    </React.Fragment>
+  );
+};
+
+// A day's loop: a picture to press, beside who plays when.
+const AdLoopRow = ({ day, title, tall, bookings, children }) => (
+  <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
+    {day.plan && <AdThumb clips={adLoopClips(day)} plan={day.plan} bookings={bookings} title={title} tall={tall}
+                          width={tall ? 72 : 128} height={tall ? 128 : 72} />}
+    <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>{children}</div>
+  </div>
+);
+
 // The videos a brand plays, with a button that opens the library.
-const AdVideos = ({ videos, onPick }) => (
+const AdVideos = ({ videos, tall, onPick }) => (
   <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start' }}>
     {videos.map((v) => (
-      <div key={v.url} style={{ fontSize: 13, color: 'var(--ink-1)', overflowWrap: 'anywhere' }}>{v.title || v.url}</div>
+      <div key={v.url} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <AdThumb clips={[v]} title={v.title || 'Video'} tall={tall} width={40} height={40} />
+        <span style={{ fontSize: 13, color: 'var(--ink-1)', overflowWrap: 'anywhere' }}>{v.title || v.url}</span>
+      </div>
     ))}
     <Button size="sm" icon={videos.length ? null : <Icon.plus size={12} />} onClick={onPick}>
       {videos.length ? 'Change videos' : 'Choose videos'}
@@ -147,17 +272,24 @@ const AdVideos = ({ videos, onPick }) => (
 );
 
 const AdPicker = ({ brand, orientation, videos, onPick, onClose }) => {
+  const [watching, setWatching] = React.useState(null);
   const initial = videos.map((v) => {
     const inLibrary = (window.MOCK_VIDEOS || []).find((x) => (x.mediaUrl || x.url) === v.url);
     return inLibrary ? eventsItemFromVideo(inLibrary) : { id: v.url, title: v.title, url: v.url };
   });
   return (
-    <EventsContentPicker
-      title={brand ? `Videos for ${brand}` : 'Videos'} orientation={orientation} initial={initial}
-      videosOnly emptyText="No videos chosen" emptySave="Save"
-      onSave={(items) => onPick(items.map((i) => ({ url: i.url, title: i.title })))}
-      onClose={onClose}
-    />
+    <React.Fragment>
+      <EventsContentPicker
+        title={brand ? `Videos for ${brand}` : 'Videos'} orientation={orientation} initial={initial}
+        videosOnly emptyText="No videos chosen" emptySave="Save"
+        onSave={(items) => onPick(items.map((i) => ({ url: i.url, title: i.title })))}
+        onClose={onClose} onWatch={setWatching} locked={!!watching}
+      />
+      {watching && (
+        <AdWatch title={watching.title} clips={[{ url: watching.mediaUrl || watching.url, title: watching.brand }]}
+                 tall={!(watching.width > watching.height)} onClose={() => setWatching(null)} />
+      )}
+    </React.Fragment>
   );
 };
 
@@ -263,7 +395,7 @@ const AdBookingEditor = ({ data, booking, onClose, onSaved }) => {
       </div>
       <div>
         <div style={{ fontSize: 12, color: 'var(--ink-3)', marginBottom: 6 }}>Videos</div>
-        <AdVideos videos={b.videos} onPick={() => setPicking(true)} />
+        <AdVideos videos={b.videos} tall={place.orientation !== 'landscape'} onPick={() => setPicking(true)} />
       </div>
       <AdLabel label="Notes">
         <textarea style={{ ...adBox, height: 56, padding: 8, resize: 'vertical' }} value={b.notes || ''} maxLength={500} onChange={(e) => set('notes', e.target.value)} />
@@ -271,7 +403,9 @@ const AdBookingEditor = ({ data, booking, onClose, onSaved }) => {
       {preview && preview.plan && (
         <div>
           <div style={{ fontSize: 12, color: 'var(--ink-3)', marginBottom: 6 }}>The loop on {adDay(preview.day)}</div>
-          <AdLoop plan={preview.plan} bookings={data.bookings} />
+          <AdLoopRow day={preview} title={`Loop on ${adDay(preview.day)}`} tall={place.orientation !== 'landscape'} bookings={data.bookings}>
+            <AdLoop plan={preview.plan} bookings={data.bookings} />
+          </AdLoopRow>
         </div>
       )}
       {(error || (preview && preview.problem)) && <AdNote tone="err">{error || preview.problem}</AdNote>}
@@ -346,7 +480,7 @@ const AdPlacementEditor = ({ data, placement, onClose, onSaved }) => {
       </div>
       <div>
         <div style={{ fontSize: 12, color: 'var(--ink-3)', marginBottom: 6 }}>Our videos, for the part of the loop that isn't booked</div>
-        <AdVideos videos={p.house.videos} onPick={() => setPicking(true)} />
+        <AdVideos videos={p.house.videos} tall={p.orientation !== 'landscape'} onPick={() => setPicking(true)} />
       </div>
       {error && <AdNote tone="err">{error}</AdNote>}
       {picking && (
@@ -372,14 +506,14 @@ const AdCardTitle = ({ title, sub, children }) => (
 // How a day's loop is coming along.
 const AdLoopState = ({ day, canEdit, act }) => {
   if (day.problem) return <AdNote tone="err">{day.problem}</AdNote>;
-  const { state, error, key, url } = day.loop;
+  const { state, error, key } = day.loop;
   if (state === 'failed') return (
     <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
       <AdNote tone="err">The loop couldn't be made. {error}</AdNote>
       {canEdit && <Button size="sm" onClick={() => act('POST', `/api/ads/loops/${key}/retry`, {}, 'Trying again')}>Try again</Button>}
     </div>
   );
-  if (state === 'ready') return <a href={url} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: 'var(--ink-3)', textDecoration: 'underline' }}>Watch the loop</a>;
+  if (state === 'ready') return null;
   return <AdNote>{state === 'building' ? 'The loop is being made.' : 'The loop will be made in a moment.'}</AdNote>;
 };
 
@@ -388,6 +522,7 @@ const AdPlacementCard = ({ p, data, act, onEdit }) => {
   const off = p.liveSince ? p.screens.filter((s) => !s.on) : [];
   const offline = p.screens.filter((s) => !s.online).length;
   const wrong = (d) => d && (d.problem || d.loop.state === 'failed');
+  const tall = p.orientation !== 'landscape';
   const status = p.paused ? ['warn', 'Paused']
     : wrong(p.today) || p.coming.some(wrong) ? ['err', 'Needs attention']
     : !p.today ? ['neutral', 'Nothing booked today']
@@ -399,17 +534,21 @@ const AdPlacementCard = ({ p, data, act, onEdit }) => {
       </AdCardTitle>
 
       {p.today && !p.paused && (
-        <React.Fragment>
+        <AdLoopRow day={p.today} title={`${p.name} loop, today`} tall={tall} bookings={data.bookings}>
+          <div style={{ fontSize: 13, color: 'var(--ink-1)' }}>Today</div>
           {p.today.plan && <AdLoop plan={p.today.plan} bookings={data.bookings} />}
           <AdLoopState day={p.today} canEdit={data.canEdit} act={act} />
-        </React.Fragment>
+        </AdLoopRow>
       )}
       {!p.paused && p.coming.map((d) => (
-        <div key={d.day} style={{ borderTop: 'var(--border-faint)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <div style={{ fontSize: 13, color: 'var(--ink-1)' }}>
-            From {adDay(d.day)}: {d.brands.map((b) => `${b.brand} ${b.share}%`).join(', ')}
-          </div>
-          {(d.problem || d.loop.state !== 'waiting') && <AdLoopState day={d} canEdit={data.canEdit} act={act} />}
+        <div key={d.day} style={{ borderTop: 'var(--border-faint)', paddingTop: 12 }}>
+          <AdLoopRow day={d} title={`${p.name} loop from ${adDay(d.day)}`} tall={tall} bookings={data.bookings}>
+            <div style={{ fontSize: 13, color: 'var(--ink-1)' }}>
+              From {adDay(d.day)}{!d.plan && `: ${d.brands.map((b) => `${b.brand} ${b.share}%`).join(', ')}`}
+            </div>
+            {d.plan && <AdLoop plan={d.plan} bookings={data.bookings} />}
+            {(d.problem || d.loop.state !== 'waiting') && <AdLoopState day={d} canEdit={data.canEdit} act={act} />}
+          </AdLoopRow>
         </div>
       ))}
       {p.paused && <AdNote>The screens are on their own playlists. Bookings start again when you restart it.</AdNote>}
@@ -458,7 +597,7 @@ const AdBillboardCard = () => (
 const AD_STATES = [['on', 'On now'], ['coming', 'Coming up'], ['draft', 'Drafts'], ['done', 'Finished']];
 
 const AdBookings = ({ data, onEdit }) => {
-  const places = Object.fromEntries(data.placements.map((p) => [p.id, p.name]));
+  const places = Object.fromEntries(data.placements.map((p) => [p.id, p]));
   if (!data.bookings.length) return <Card padding={20}><AdNote>No bookings yet.</AdNote></Card>;
   return (
     <Card padding={0}>
@@ -472,13 +611,17 @@ const AdBookings = ({ data, onEdit }) => {
             {rows.map((b) => (
               <div key={b.id} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 14px', padding: '10px 16px', borderTop: 'var(--border-faint)' }}>
                 <div style={{ flex: '2 1 200px', minWidth: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {b.videos.length > 0
+                    ? <AdThumb clips={b.videos} title={`${b.brand} ${b.videos.length === 1 ? 'video' : 'videos'}`}
+                               tall={(places[b.placementId] || {}).orientation !== 'landscape'} width={40} height={40} />
+                    : <div style={{ width: 40, height: 40, flexShrink: 0, borderRadius: 4, background: 'var(--ink-9)' }} />}
                   <span className={adColour(data.bookings, b.id, b.brand)} style={{ width: 9, height: 9, borderRadius: 2, flexShrink: 0 }} />
                   <span style={{ fontSize: 14, fontWeight: 500, color: 'var(--ink-0)' }}>{b.brand}</span>
-                  <span style={{ fontSize: 13, color: 'var(--ink-4)' }}>{places[b.placementId]}</span>
+                  <span style={{ fontSize: 13, color: 'var(--ink-4)' }}>{(places[b.placementId] || {}).name}</span>
                 </div>
                 <div className="tnum" style={{ flex: '2 1 180px', fontSize: 13, color: 'var(--ink-2)' }}>{adDates(b.startDate, b.endDate)}</div>
                 <div className="tnum" style={{ flex: '1 1 110px', fontSize: 13, color: 'var(--ink-3)' }}>{b.share}%, {adCount(b.videos.length, 'video')}</div>
-                <div style={{ flex: '0 0 138px', display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                <div style={{ flex: '0 0 138px', marginLeft: 'auto', display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
                   {(b.firstOnAt || state === 'on' || state === 'done') && <Button size="sm" onClick={() => navigate(`/advertising/proof/${b.id}`)}>Proof of play</Button>}
                   {data.canEdit && <Button size="sm" variant="ghost" icon={<Icon.edit size={12} />} title={`Edit the ${b.brand} booking`} onClick={() => onEdit(b)} />}
                 </div>

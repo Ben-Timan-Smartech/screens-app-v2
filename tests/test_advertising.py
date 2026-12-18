@@ -541,6 +541,8 @@ class Server(unittest.TestCase):
         got = self.ok("POST", "/api/ads/plan", {"placementId": "holt-columns", "brand": "Anker", "share": 25,
                                                 "videos": [video("anker")], "startDate": self.today, "endDate": self.today})
         self.assertEqual({b["brand"]: b["share"] for b in got["plan"]["brands"]}, {"tm:rw": 75.0, "Anker": 25.0})
+        self.assertEqual({(s["brand"], s["url"]) for s in got["plan"]["slots"]},
+                         {("tm:rw", video("tmrw")["url"]), ("Anker", video("anker")["url"])})
         self.assertEqual(self.ok("GET", "/api/ads")["bookings"], [])
         self.book(share=80)
         got = self.ok("POST", "/api/ads/plan", {"placementId": "holt-columns", "brand": "Anker", "share": 25,
@@ -647,6 +649,10 @@ class Server(unittest.TestCase):
         self.bucket[f"v/{rec['sha256']}.mp4"] = b"the loop"
         r, out = self.req("GET", f"/media/loop/{rec['sha256']}.mp4")
         self.assertEqual((r.status, out), (200, b"the loop"))
+        with mock.patch.object(serve.media_copies, "bucket", lambda: "b"):
+            r, out = self.req("GET", f"/media/loop/{rec['sha256']}.mp4?via=bucket")
+        self.assertEqual((r.status, r.getheader("Location")),
+                         (302, f"{serve.media_copies.GCS}/b/v/{rec['sha256']}.mp4"))
         r, out = self.req("GET", f"/media/loop/{'9' * 64}.mp4")
         self.assertGreaterEqual(r.status, 400)
         self.assertEqual(self.req("GET", "/media/loop/../../users.json")[0].status, 404)

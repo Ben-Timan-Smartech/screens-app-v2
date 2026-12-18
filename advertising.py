@@ -266,11 +266,14 @@ def plan(spec: dict) -> dict:
         raise AdError(str(e))
 
 
-def show_plan(made: dict, entries: list[dict]) -> dict:
-    """A plan with names, for the CMS."""
+def show_plan(made: dict, entries: list[dict], spec: dict) -> dict:
+    """A plan with names, and which library video each turn is, for the CMS."""
     who = [{"key": e["key"], "brand": e["brand"]} for e in entries]
+    urls = [{made_from["src"]: v["url"] for made_from, v in zip(b["videos"], e["videos"])}
+            for b, e in zip(spec["brands"], entries)]
     return {"seconds": made["seconds"],
-            "slots": [{"start": s["start"], "seconds": s["seconds"], **who[int(s["brand"])]} for s in made["slots"]],
+            "slots": [{"start": s["start"], "seconds": s["seconds"], **who[int(s["brand"])],
+                       "url": urls[int(s["brand"])][s["video"]]} for s in made["slots"]],
             "brands": [{**who[int(b["brand"])], "plays": b["plays"], "seconds": b["seconds"],
                         "share": b["share"], "wanted": b["wanted"]} for b in made["brands"]]}
 
