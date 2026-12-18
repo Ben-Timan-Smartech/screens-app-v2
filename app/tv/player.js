@@ -25,7 +25,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'web-1.3.5';
+  var VERSION = 'web-1.3.6';
   var FLAVOR = 'web';
 
   // ── On a Windows PC ─────────────────────────────────────────────────
@@ -527,7 +527,11 @@
       measure: measureBy + (ms ? ', stored stream' : calm ? ', ' + (calmPhase || 'calm') + ', spare ' + (calmSpareMs === null ? '?' : Math.round(calmSpareMs)) +
         ', back ' + (calmBackMs === null ? '?' : Math.round(calmBackMs)) + ', reopened ' + calmLoads : rateWorks === false ? ', no speed control' : ''),
       seeks: seekTimes.filter(function (t) { return localNow() - t < 600000; }).length,
-      state: ms ? (ms.state === 'playing' ? 'playing' : 'loading') : calmPhase && calmPhase !== 'opening' ? (waiting ? 'waiting' : 'playing') : waiting ? 'waiting' : !item ? 'idle' : item.type === 'image' ? 'image' : playing ? 'playing' : 'loading'
+      // A hidden page isn't on screen, whatever phase the video was left in:
+      // the ticks stop moving it on, so 'playing' would stay up for hours. A
+      // Samsung switched off into standby keeps the page running like this,
+      // and proof of play counts only 'playing' (Holt, 14/12/2026).
+      state: document.hidden ? 'hidden' : ms ? (ms.state === 'playing' ? 'playing' : 'loading') : calmPhase && calmPhase !== 'opening' ? (waiting ? 'waiting' : 'playing') : waiting ? 'waiting' : !item ? 'idle' : item.type === 'image' ? 'image' : playing ? 'playing' : 'loading'
     };
   }
 

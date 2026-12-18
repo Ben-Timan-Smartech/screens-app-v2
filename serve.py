@@ -5627,6 +5627,28 @@ def _clean_sync_report(raw) -> dict | None:
     return out
 
 
+_REGISTER_QUIET_SEC = 600         # far longer than any heartbeat (Android 10 s, web 20 or 60 s): an outage, not a restart
+
+
+def _register_note(prev: dict, now: float) -> str:
+    """For the [register] log line, when a screen comes back after going quiet:
+    how long it was gone and what it last said. "hidden" first means the TV
+    was switched off; "playing" means the page stopped while it was playing.
+    Heartbeats aren't logged one by one, so this is the only record of it."""
+    try:
+        quiet = now - float(prev.get("lastHeartbeat") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if not prev.get("lastHeartbeat") or quiet < _REGISTER_QUIET_SEC:
+        return ""
+    st = prev.get("syncStatus") if isinstance(prev.get("syncStatus"), dict) else {}
+    said = str(st.get("state") or "nothing")[:20]
+    if prev.get("screenOn") is False:
+        said += ", screen off"
+    gone = f"{round(quiet / 60)} min" if quiet < 48 * 3600 else f"{round(quiet / 86400)} days"
+    return f" back after {gone}, last said {said}"
+
+
 def _compute_playback(items: list, group_id: str, current_revision: int, now: float) -> dict | None:
     """Legacy: returns the same epoch info plus a server-computed
     `(item, position)` block for older tablets that haven't picked up
@@ -8956,6 +8978,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             _note_player_start(self._client_ip())
             with _STATE_LOCK:
                 prev = _screens.get(device_id, {})
+                came_back = _register_note(prev, time.time())
                 # v0.1.81: if an operator has renamed this screen from the
                 # CMS (nameSetByOperator), keep that name across re-
                 # registration. A tablet re-registers on every app relaunch
@@ -9027,7 +9050,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 # below clears any auto-set "store:*" groups so the
                 # current install resets cleanly.
                 _save_screens()
-            print(f"[register] {device_id} ({name})", file=sys.stderr)
+            print(f"[register] {device_id} ({name}){came_back}", file=sys.stderr)
             _log_activity(
                 kind="register",
                 text=f"{name} {'registered' if is_new else 're-registered'}",
