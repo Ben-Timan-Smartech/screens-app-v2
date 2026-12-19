@@ -37,13 +37,13 @@ import kotlinx.coroutines.withContext
  *
  * Recovery ladder when any signal fires:
  *
- *   • **Kick (cheap):** [Player.prepare]. Re-resolves the current
- *     media item — fixes most transient stalls (network blip, brief
- *     decoder hiccup) without disturbing the queue or wall-clock
- *     playback position.
+ *   • **Kick (cheap):** [Player.prepare] after an error, otherwise a
+ *     seek to the current position, which flushes the decoder and
+ *     re-reads the file — fixes most transient stalls without
+ *     disturbing the queue or playback position.
  *   • **Rebuild (medium):** [onKick] callback — caller passes a
- *     lambda that re-publishes the current playlist (e.g.
- *     `repository.refreshPlaylist()`). Useful when the queue itself
+ *     lambda that re-publishes the current playlist with a new
+ *     revision (`repository.restartPlayer()`). Useful when the queue itself
  *     is in a weird state.
  *   • **Restart (nuclear):** [onRestart] callback — caller passes
  *     `repository.scheduleSelfRestart`, which kills the activity and
@@ -492,7 +492,7 @@ class PlaybackWatchdog(
         when (effective) {
             RecoveryLevel.KICK -> {
                 LogBuffer.w(TAG, "Watchdog KICK — $reason · $fmt")
-                withContext(Dispatchers.Main) { player.prepare() }
+                withContext(Dispatchers.Main) { kick() }
             }
             RecoveryLevel.REBUILD -> {
                 LogBuffer.w(TAG, "Watchdog REBUILD — $reason · $fmt")
@@ -506,6 +506,19 @@ class PlaybackWatchdog(
                     withContext(Dispatchers.Main) { onRestart() }
                 }.onFailure { LogBuffer.w(TAG, "Restart callback failed: ${it.message}") }
             }
+        }
+    }
+
+    /** The cheap rung. prepare() alone only does anything from
+     *  STATE_IDLE (after an error); on a READY-but-frozen or endlessly
+     *  BUFFERING player it was a no-op, so the ladder effectively started at
+     *  REBUILD. Seeking to the current position flushes the renderers and
+     *  re-reads from the file, which is what a stalled decoder needs. */
+    private fun kick() {
+        if (player.playbackState == Player.STATE_IDLE) {
+            player.prepare()
+        } else {
+            player.seekTo(player.currentMediaItemIndex, player.currentPosition.coerceAtLeast(0L))
         }
     }
 

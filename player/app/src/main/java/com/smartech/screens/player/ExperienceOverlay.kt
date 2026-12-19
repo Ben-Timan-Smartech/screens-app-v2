@@ -30,9 +30,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -126,7 +126,9 @@ fun ExperienceOverlay(
 private fun AttractPrompt(position: String, onLaunch: () -> Unit) {
     val atBottom = position.equals("bottom", ignoreCase = true)
     val pulse = rememberInfiniteTransition(label = "attractPulse")
-    val glow by pulse.animateFloat(
+    // Read only inside graphicsLayer below, so the pulse redraws the layer
+    // without recomposing the composable 60 times a second.
+    val glow = pulse.animateFloat(
         initialValue = 0.72f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -170,7 +172,7 @@ private fun AttractPrompt(position: String, onLaunch: () -> Unit) {
                 ) { onLaunch() }
                 // ~44dp tall overall — still a comfortable touch target.
                 .padding(horizontal = 26.dp, vertical = 14.dp)
-                .alpha(glow),
+                .graphicsLayer { alpha = glow.value },
         )
     }
 }

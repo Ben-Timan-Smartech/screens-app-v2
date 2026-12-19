@@ -47,7 +47,8 @@ class PlayerController(context: Context) {
         get() = rawUri(
             when (bundledBrand?.lowercase()) {
                 "smartech" -> R.raw.splash_smartech
-                "tmrw"     -> R.raw.splash_tmrw
+                // The tm:rw splash is the neutral default (they were byte-
+                // identical copies), so one 1080p file serves both.
                 else       -> R.raw.splash
             }
         )
@@ -839,10 +840,14 @@ class PlayerController(context: Context) {
             )
             val isLow = tier == "low"
 
+            // Everything plays from local files, so a long buffer buys
+            // nothing and costs RAM: 60 s of 8 Mbps video is ~60 MB held in
+            // memory. An old London box (1 GB, Allwinner A64) had 90 MB free
+            // on 17/12/2026. A few seconds ahead is plenty for a disk read.
             val loadControl = DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
-                    /* minBufferMs                 */ if (isLow) 10_000 else 30_000,
-                    /* maxBufferMs                 */ if (isLow) 20_000 else 60_000,
+                    /* minBufferMs                 */ if (isLow) 5_000 else 8_000,
+                    /* maxBufferMs                 */ if (isLow) 10_000 else 15_000,
                     /* bufferForPlaybackMs         */ 1_500,
                     /* bufferForPlaybackAfterRebufferMs */ 3_000,
                 )
@@ -857,7 +862,7 @@ class PlayerController(context: Context) {
             LogBuffer.i(
                 "PlayerController",
                 "ExoPlayer built for $tier-tier device " +
-                    "(buffer ${if (isLow) "10/20s" else "30/60s"}, decoder-fallback on)",
+                    "(buffer ${if (isLow) "5/10s" else "8/15s"}, decoder-fallback on)",
             )
             return ExoPlayer.Builder(context, renderers)
                 .setLoadControl(loadControl)
