@@ -360,6 +360,26 @@ const webViewLabel = (s) => {
   })[s.webViewPackage] || s.webViewPackage;
   return s.webViewVersion ? `${name} ${s.webViewVersion}` : name;
 };
+// v0.2.28: the connection a v0.2.28+ player reports on every heartbeat.
+// "Wi-Fi 2.4 GHz · -71 dBm (fair) · 72 Mbps". Weak signal reads as a warning.
+const networkStatus = (s) => {
+  const n = s?.network;
+  if (!n || !n.type) return { label: '—' };
+  if (n.type === 'WIRED') return { label: 'Wired (Ethernet)', tone: 'ok' };
+  if (n.type === 'CELLULAR') return { label: 'Mobile data' };
+  if (n.type === 'OFFLINE') return { label: 'No network', tone: 'warn' };
+  if (n.type !== 'WIRELESS') return { label: 'Unknown' };
+  const parts = [n.freqMhz ? `Wi-Fi ${n.freqMhz < 3000 ? '2.4' : n.freqMhz < 5900 ? '5' : '6'} GHz` : 'Wi-Fi'];
+  let tone;
+  if (n.rssiDbm != null) {
+    const r = n.rssiDbm;
+    const word = r >= -55 ? 'excellent' : r >= -67 ? 'good' : r >= -75 ? 'fair' : 'weak';
+    parts.push(`${r} dBm (${word})`);
+    if (r < -75) tone = 'warn';
+  }
+  if (n.linkMbps) parts.push(`${n.linkMbps} Mbps`);
+  return { label: parts.join(' · '), tone };
+};
 const agoFromEpoch = (at) => (at ? formatSecondsAgo(Date.now() / 1000 - at) : 'never');
 
 const ContentModeCard = ({ screen, canEdit, isLive, onSave, onReload }) => {
@@ -1307,6 +1327,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
       ? `Android ${lastKnown.androidVersion}${lastKnown.androidSdk ? ` · API ${lastKnown.androidSdk}` : ''}`
       : '—',
     webView:       webViewLabel(lastKnown) || '—',
+    network:       networkStatus(lastKnown),
     // A PC running tm:rw Screens for Windows reports these instead of
     // Android and WebView. Uptime only while it's checking in.
     pc:            lastKnown.windows ? {
@@ -1334,7 +1355,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
     device: 'Pending registration',
     tier: '—', orientation: screen.orient || '—',
     storage: '—', free: '—', appVersion: '—', revision: '—',
-    android: '—', webView: '—', pc: null,
+    android: '—', webView: '—', network: { label: '—' }, pc: null,
     autoUpdate: { label: '—' },
   };
 
@@ -2135,6 +2156,7 @@ const ScreenDetail = ({ onOpenSync, storeId, screenId }) => {
                   <>
                     <StatusLine label="Android" value={statusValues.android} mono />
                     <StatusLine label="WebView" value={statusValues.webView} mono />
+                    <StatusLine label="Connection" value={statusValues.network.label} tone={statusValues.network.tone} mono />
                   </>
                 )}
                 <StatusLine label="Playlist" value={statusValues.revision} mono />

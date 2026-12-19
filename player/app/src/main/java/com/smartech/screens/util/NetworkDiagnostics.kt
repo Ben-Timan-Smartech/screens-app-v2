@@ -274,6 +274,41 @@ object NetworkDiagnostics {
         )
     }
 
+    /** v0.2.28: what the heartbeat reports about the screen's connection, so
+     *  the CMS can tell a weak signal from a crowded network without anyone
+     *  running the network test on the screen. [freqMhz] below 3000 is the
+     *  2.4 GHz band. Null fields mean "not on Wi-Fi" or "not reported". No
+     *  network name: reading it needs the location permission. */
+    data class LinkSnapshot(
+        val type: ConnectionType,
+        val rssiDbm: Int?,
+        val freqMhz: Int?,
+        val linkMbps: Int?,
+    )
+
+    /** Cheap enough to call on every heartbeat: two system lookups, no
+     *  network traffic. Never throws. */
+    fun quickLink(context: Context): LinkSnapshot = runCatching {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val type = when {
+            caps == null -> ConnectionType.OFFLINE
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> ConnectionType.WIRED
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)     -> ConnectionType.WIRELESS
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> ConnectionType.CELLULAR
+            else -> ConnectionType.UNKNOWN
+        }
+        if (type != ConnectionType.WIRELESS) return@runCatching LinkSnapshot(type, null, null, null)
+        @Suppress("DEPRECATION")
+        val info = context.applicationContext.getSystemService(WifiManager::class.java)?.connectionInfo
+        LinkSnapshot(
+            type = type,
+            rssiDbm = info?.rssi?.takeIf { it != Int.MIN_VALUE && it != 0 && it > -127 },
+            freqMhz = info?.frequency?.takeIf { it > 0 },
+            linkMbps = info?.linkSpeed?.takeIf { it > 0 },
+        )
+    }.getOrElse { LinkSnapshot(ConnectionType.UNKNOWN, null, null, null) }
+
     private fun rssiLabel(dbm: Int): String = when {
         dbm >= -55 -> "Excellent"
         dbm >= -67 -> "Good"
